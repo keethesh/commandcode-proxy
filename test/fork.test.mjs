@@ -5,6 +5,9 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { setup, startProxy, startMockUpstream, allocPort } from './helpers.mjs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const AUTH = { Authorization: 'Bearer user_test' };
 const UUID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -279,4 +282,51 @@ test('fork: 伪造信号值的形状与真实机器一致（MachineGuid/MAC/主�
     assert.equal(c.collectorVersion, 1);
     assert.equal(c.runtime, 'cli', 'CLI 的 runtime 恒为 cli');
   } finally { await proxy.kill(); await mock.close(); }
+});
+
+// ── key 热加载：改 config.json 不用重启 ──────────────────
+// 运维契约：加 key = 写文件。重启会掐断在跑的请求，所以「改完必须重启」是缺陷。
+test('fork: config.json 新增 fallback key 无需重启即生效', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'ccp-hot-'));
+  writeFileSync(join(cwd, 'config.json'), JSON.stringify({ fallbackApiKeys: [] }));
+  const s = await setup({ cwd, env: { HOME: cwd, CC_API_KEY: '', COMMAND_CODE_API_KEY: '' }, onRequest: (req, res) => {
+    if (!(req.headers.authorization || '').includes('user_dead')) return false;
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
+    return true;
+  } });
+  try {
+    const body = { ...CHAT, stream: false };
+    const before = await s.proxy.post('/v1/chat/completions', body, { Authorization: 'Bearer user_dead' });
+    await before.text();
+    assert.equal(before.status, 401, '还没有 fallback key 时应原样透出上游 401');
+
+    writeFileSync(join(cwd, 'config.json'), JSON.stringify({ fallbackApiKeys: ['user_new'] }));
+    const after = await s.proxy.post('/v1/chat/completions', body, { Authorization: 'Bearer user_dead' });
+    assert.equal(after.status, 200, '写进 config.json 的新 key 应立即进入轮换链，无需重启');
+    await after.text();
+    assert.match(s.mock.lastGenerate().headers.authorization, /user_new/, '应换用新加的 key');
+  } finally { await s.close(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('fork: config.json 写坏时保留上一次的 key 链', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'ccp-hot-bad-'));
+  writeFileSync(join(cwd, 'config.json'), JSON.stringify({ fallbackApiKeys: ['user_new'] }));
+  const s = await setup({ cwd, env: { HOME: cwd, CC_API_KEY: '', COMMAND_CODE_API_KEY: '' }, onRequest: (req, res) => {
+    if (!(req.headers.authorization || '').includes('user_dead')) return false;
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
+    return true;
+  } });
+  try {
+    const body = { ...CHAT, stream: false };
+    const ok = await s.proxy.post('/v1/chat/completions', body, { Authorization: 'Bearer user_dead' });
+    await ok.text();
+    assert.equal(ok.status, 200, '前置：key 已加载');
+
+    writeFileSync(join(cwd, 'config.json'), '{ not json');
+    const r = await s.proxy.post('/v1/chat/completions', body, { Authorization: 'Bearer user_dead' });
+    assert.equal(r.status, 200, '半个文件不该把整个 key 池清空');
+    await r.text();
+  } finally { await s.close(); rmSync(cwd, { recursive: true, force: true }); }
 });

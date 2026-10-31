@@ -8,7 +8,7 @@ import tls from 'tls';
 import { Readable } from 'stream';
 import crypto from 'crypto';
 import { randomUUID } from 'crypto';
-import { readFileSync, existsSync, appendFileSync } from 'fs';
+import { readFileSync, existsSync, appendFileSync, statSync } from 'fs';
 import { resolve, dirname, join } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath } from 'url';
@@ -1373,16 +1373,41 @@ function sendJSON(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+// ── key 热加载 ──────────────────────────────────────
+// config.json 的 apiKey / fallbackApiKeys 按 mtime 重读：加 key 不用重启服务，
+// 也不用等进程重启窗口。其他配置项仍然只在启动时读（改端口等还是要重启）。
+// 解析失败时保留上一次成功的 key 集合，不让半个文件把整个 key 池清空。
+const CONFIG_FILE = resolve(__dirname, 'config.json');
+let hotKeyCfg = { mtime: -1, apiKey: null, fallback: [] };
+
+function hotKeys() {
+  let mtime;
+  try { mtime = statSync(CONFIG_FILE).mtimeMs; } catch { return hotKeyCfg; } // 没有 config.json：沿用启动时的结果
+  if (mtime === hotKeyCfg.mtime) return hotKeyCfg;
+  try {
+    const user = JSON.parse(readFileSync(CONFIG_FILE, 'utf8'));
+    hotKeyCfg = {
+      mtime,
+      apiKey: typeof user.apiKey === 'string' && user.apiKey.trim() ? user.apiKey.trim() : null,
+      fallback: Array.isArray(user.fallbackApiKeys) ? user.fallbackApiKeys : [],
+    };
+  } catch (e) {
+    log('warn', 'config.json reload failed, keeping previous keys', { error: e.message });
+  }
+  return hotKeyCfg;
+}
+
 // 有序 fallback key 链：配置/环境变量/本机 CLI 登录，最后是 config.json 的
 // fallbackApiKeys 舰队。getFallbackApiKey() 返回第一个（保持既有调用方语义），
 // forwardWithKeyRotation() 用整条链做上游拒 key 时的轮换。
 function getFallbackKeyChain() {
   const chain = [];
+  const keys = hotKeys();
   const push = (k) => {
     const t = typeof k === 'string' ? k.trim() : '';
     if (t && !chain.includes(t)) chain.push(t);
   };
-  push(CFG.apiKey);
+  push(keys.apiKey);
   push(process.env.CC_API_KEY);
   push(process.env.COMMAND_CODE_API_KEY);
   try {
@@ -1392,7 +1417,7 @@ function getFallbackKeyChain() {
       push(auth.apiKey);
     }
   } catch {}
-  if (Array.isArray(CFG.fallbackApiKeys)) for (const k of CFG.fallbackApiKeys) push(k);
+  for (const k of keys.fallback) push(k);
   return chain;
 }
 
