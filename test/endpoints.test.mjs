@@ -66,7 +66,16 @@ test('GET /v1/models uses /provider/v1/models?view=client', async () => {
   const s = await setup({ env: { CC_USE_PROVIDER_MODELS: 'true' }, onRequest: (req, res) => {
     if (req.url === '/provider/v1/models?view=client') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ data: [{ id: 'test/model-1', object: 'model' }] }));
+      res.end(JSON.stringify({
+        data: [{
+          id: 'test/model-1',
+          object: 'model',
+          context_length: 500000,
+          inputModalities: ['text', 'image', 'audio'],
+          maxOutputTokens: 32000,
+          reasoningEfforts: ['off', 'low', 'high'],
+        }],
+      }));
     }
   }});
   try {
@@ -75,6 +84,11 @@ test('GET /v1/models uses /provider/v1/models?view=client', async () => {
     const j = await r.json();
     assert.ok(Array.isArray(j.data));
     assert.equal(j.data[0].id, 'test/model-1');
+    assert.equal(j.data[0].context_length, 500000);
+    assert.deepEqual(j.data[0].input_modalities, ['text', 'image']);
+    assert.equal(j.data[0].max_output_tokens, 32000);
+    assert.equal(j.data[0].reasoning, true);
+    assert.deepEqual(j.data[0].supported_reasoning_levels, ['none', 'low', 'high']);
   } finally { await s.close(); }
 });
 

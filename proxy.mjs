@@ -811,8 +811,8 @@ function buildCcRequest(openaiReq) {
     body.params.temperature = temperature;
   }
   if (reasoning_effort !== undefined) {
-    // Upstream CC supports only "low"|"medium"|"high"|"xhigh"|"max", not "none". Map "none" -> "low".
-    body.params.reasoning_effort = reasoning_effort === 'none' ? 'low' : reasoning_effort;
+    // Upstream CC uses "off" for thinking-off; OpenAI clients send "none".
+    body.params.reasoning_effort = reasoning_effort === 'none' ? 'off' : reasoning_effort;
   }
   // The CLI always sends tools (an empty array if there are no tools). An empty array and an omitted key are distinguishable on the wire, so match the CLI here.
   // The CLI's toWireTools includes only name / description / input_schema, with no type field;
@@ -3200,11 +3200,26 @@ async function fetchModels(apiKey) {
     if (response.ok) {
       const data = await response.json();
       if (Array.isArray(data.data)) {
-        dynamicModels = data.data.map(m => ({
-          id: m.id,
-          name: m.name || m.id,
-          context_length: m.context_length || 1000000,
-        }));
+        dynamicModels = data.data.map(m => {
+          const entry = {
+            id: m.id,
+            name: m.name || m.id,
+            context_length: m.context_length || 1000000,
+          };
+          if (Array.isArray(m.inputModalities)) {
+            const mods = m.inputModalities.filter(x => x === 'text' || x === 'image');
+            if (mods.length) entry.input_modalities = mods;
+          }
+          if (Number.isInteger(m.maxOutputTokens) && m.maxOutputTokens > 0) {
+            entry.max_output_tokens = m.maxOutputTokens;
+          }
+          if (Array.isArray(m.reasoningEfforts) && m.reasoningEfforts.length) {
+            entry.reasoning = true;
+            // OpenAI-style clients spell the off switch "none"; the upstream route calls it "off".
+            entry.supported_reasoning_levels = m.reasoningEfforts.map(e => (e === 'off' ? 'none' : e));
+          }
+          return entry;
+        });
         modelsLastFetch = now;
         log('info', 'Fetched models from Provider API', { count: dynamicModels.length });
         return dynamicModels;
@@ -4163,6 +4178,9 @@ async function handleModels(req, res) {
       owned_by: 'command-code',
       context_length: m.context_length || 1000000,
       max_model_len: m.context_length || 1000000,
+      ...(m.input_modalities ? { input_modalities: m.input_modalities } : {}),
+      ...(m.max_output_tokens ? { max_output_tokens: m.max_output_tokens } : {}),
+      ...(m.reasoning ? { reasoning: true, supported_reasoning_levels: m.supported_reasoning_levels } : {}),
     })),
   });
 }
