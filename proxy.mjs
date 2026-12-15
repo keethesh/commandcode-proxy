@@ -6,6 +6,7 @@ import http from 'http';
 import https from 'https';
 import tls from 'tls';
 import { Readable } from 'stream';
+import { StringDecoder } from 'string_decoder';
 import crypto from 'crypto';
 import { randomUUID } from 'crypto';
 import { readFileSync, existsSync, appendFileSync, statSync } from 'fs';
@@ -895,6 +896,8 @@ function createSseTranslator(model, completionId, created) {
   // Unrecognized finish reasons map to stop and end the stream normally without reaching this branch.
   let usage = null;
   let toolCallIndex = 0;
+  const chunkHead = `data: {"id":${JSON.stringify(completionId)},"object":"chat.completion.chunk","created":${created},"model":${JSON.stringify(model)},"choices":[{"index":0,"delta":`;
+  const chunkTail = ',"finish_reason":null}]}\n\n';
 
   return {
     lastCcEvent: '',
@@ -925,10 +928,12 @@ function createSseTranslator(model, completionId, created) {
         case 'text-delta': {
           const text = event.text || event.delta || '';
           if (!text) break;
-          const delta = chunkIndex === 0 ? { role: 'assistant', content: text } : { content: text };
+          const delta = chunkIndex === 0
+            ? `{"role":"assistant","content":${JSON.stringify(text)}}`
+            : `{"content":${JSON.stringify(text)}}`;
           chunkIndex++;
           sentRole = true;
-          out.push(makeChunk(completionId, created, model, delta, null, null));
+          out.push(chunkHead + delta + chunkTail);
           break;
         }
 
@@ -936,10 +941,10 @@ function createSseTranslator(model, completionId, created) {
           const text = event.text || '';
           if (!text) break;
           const delta = chunkIndex === 0
-            ? { role: 'assistant', reasoning_content: text }
-            : { reasoning_content: text };
+            ? `{"role":"assistant","reasoning_content":${JSON.stringify(text)}}`
+            : `{"reasoning_content":${JSON.stringify(text)}}`;
           chunkIndex++;
-          out.push(makeChunk(completionId, created, model, delta, null, null));
+          out.push(chunkHead + delta + chunkTail);
           break;
         }
 
@@ -1272,6 +1277,7 @@ function mapCcEventError(event) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
+    const decoder = new StringDecoder('utf8');
     let totalSize = 0;
     let settled = false;
     let drained = 0;
@@ -1309,13 +1315,15 @@ function readBody(req) {
         reject(err);
         return;
       }
-      chunks.push(c);
+      chunks.push(decoder.write(c));
     });
     req.on('end', () => {
       if (settled) return;
       settled = true;
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString())); }
-      catch { reject(new Error('Invalid JSON')); }
+      try {
+        const text = (chunks.length === 1 ? chunks[0] : chunks.join('')) + decoder.end();
+        resolve(JSON.parse(text));
+      } catch { reject(new Error('Invalid JSON')); }
     });
     req.on('error', e => { if (!settled) { settled = true; reject(e); } });
   });
@@ -1926,6 +1934,7 @@ async function handleChatCompletions(req, res) {
           }
 
           let hadOutput = false;
+          let pending = '';
           for (const line of lines) {
             const events = translator.parseLine(line);
             if (events) {
@@ -1938,16 +1947,15 @@ async function handleChatCompletions(req, res) {
                 });
                 started = true;
               }
-              for (const evt of events) res.write(evt);
-              await waitDrain(res);
+              for (const evt of events) pending += evt;
               hadOutput = true;
             }
             if (translator.lastCcEvent) lastCcEvent = translator.lastCcEvent;
           }
+          if (pending && !res.write(pending)) await waitDrain(res);
           // Send keepalives during silent events to prevent the client from timing out and disconnecting.
           if (started && !hadOutput) {
-            try { res.write(': keepalive\n\n'); keepaliveCount++; } catch {}
-            await waitDrain(res);
+            try { if (!res.write(': keepalive\n\n')) await waitDrain(res); keepaliveCount++; } catch {}
           }
         }
 
@@ -1959,8 +1967,7 @@ async function handleChatCompletions(req, res) {
             const events = translator.parseLine(buffer);
             if (events) {
               if (!started) started = true;
-              for (const evt of events) res.write(evt);
-              await waitDrain(res);
+              if (!res.write(events.join(''))) await waitDrain(res);
             }
           }
           if (translator.upstreamError) {
@@ -2650,6 +2657,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
       }
 
       let hadOutput = false;
+      let pending = '';
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed || trimmed === '[DONE]') continue;
@@ -2669,7 +2677,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
             if (!text) break;
             const startBlock = startThinkingBlock();
             currentThinkingText += text;
-            yield startBlock + `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: currentBlockIndex, delta: { type: 'thinking_delta', thinking: text } })}\n\n`;
+            pending += startBlock + `event: content_block_delta\ndata: {"type":"content_block_delta","index":${currentBlockIndex},"delta":{"type":"thinking_delta","thinking":${JSON.stringify(text)}}}\n\n`;
             hadOutput = true;
             break;
           }
@@ -2677,7 +2685,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
           case 'text-delta': {
             const text = event.text || '';
             const startBlock = startTextBlock();
-            yield startBlock + `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: currentBlockIndex, delta: { type: 'text_delta', text } })}\n\n`;
+            pending += startBlock + `event: content_block_delta\ndata: {"type":"content_block_delta","index":${currentBlockIndex},"delta":{"type":"text_delta","text":${JSON.stringify(text)}}}\n\n`;
             outputTokens += 1;
             hadOutput = true;
             break;
@@ -2686,16 +2694,16 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
           case 'tool-call': {
             // Close any pending text block
             const closeBlock = closeTextBlock();
-            if (closeBlock) yield closeBlock;
+            if (closeBlock) pending += closeBlock;
 
             const id = event.toolCallId || `toolu_${randomUUID().slice(0, 12)}`;
             const name = event.toolName || '';
             const input = typeof event.input === 'string' ? event.input : JSON.stringify(event.input || {});
 
             const tcIndex = nextBlockIndex++;
-            yield `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: tcIndex, content_block: { type: 'tool_use', id, name, input: {} } })}\n\n`;
-            yield `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: tcIndex, delta: { type: 'input_json_delta', partial_json: input } })}\n\n`;
-            yield `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: tcIndex })}\n\n`;
+            pending += `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: tcIndex, content_block: { type: 'tool_use', id, name, input: {} } })}\n\n`;
+            pending += `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: tcIndex, delta: { type: 'input_json_delta', partial_json: input } })}\n\n`;
+            pending += `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: tcIndex })}\n\n`;
             outputTokens += 20;
             break;
           }
@@ -2733,7 +2741,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
             hasError = true;
             const upstreamError = mapCcEventError(event);
             ctx.upstreamError = upstreamError;
-            yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: upstreamError.body.error })}\n\n`;
+            pending += `event: error\ndata: ${JSON.stringify({ type: 'error', error: upstreamError.body.error })}\n\n`;
             break;
           }
 
@@ -2745,6 +2753,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
             break;
         }
       }
+      if (pending) yield pending;
     }
 
     // Copy local counts into ctx whether or not upstream reports usage (zero-output detection and timeout logging depend on them).
@@ -2899,9 +2908,10 @@ async function handleMessages(req, res) {
           res.writeHead(200, SSE_HEADERS);
           started = true;
         }
-        for (const ev of buf) { try { res.write(ev); } catch {} }
+        let needDrain = false;
+        for (const ev of buf) { try { if (!res.write(ev)) needDrain = true; } catch {} }
         buf.length = 0;
-        await waitDrain(res);
+        if (needDrain) await waitDrain(res);
       };
 
       // Heartbeat: equivalent to ': keepalive' on the chat endpoint, which sends a comment line whenever it reads a silent event.
@@ -2927,9 +2937,10 @@ async function handleMessages(req, res) {
             await flushBuf();
           }
           if (started) {
-            try { res.write(event); } catch {}
+            let needDrain = false;
+            try { if (!res.write(event)) needDrain = true; } catch {}
             lastSentAt = Date.now();
-            await waitDrain(res);
+            if (needDrain) await waitDrain(res);
           } else {
             buf.push(event);
           }
@@ -3691,7 +3702,7 @@ function createResponsesSseTranslator(model, responseId, created) {
           }
           current.textBuf += text;
           textAcc += text;
-          out.push(sse('response.output_text.delta', { item_id: current.item.id, output_index: current.index, content_index: 0, delta: text, logprobs: [] }));
+          out.push(`event: response.output_text.delta\ndata: {"type":"response.output_text.delta","sequence_number":${seq++},"item_id":${JSON.stringify(current.item.id)},"output_index":${current.index},"content_index":0,"delta":${JSON.stringify(text)},"logprobs":[]}\n\n`);
           break;
         }
 
@@ -3703,9 +3714,7 @@ function createResponsesSseTranslator(model, responseId, created) {
             out.push.apply(out, openItem('reasoning', { type: 'reasoning', id: newResponsesId('rs_'), summary: [], status: 'in_progress' }));
           }
           current.textBuf += text;
-          out.push(sse('response.reasoning_summary_text.delta', {
-            item_id: current.item.id, output_index: current.index, summary_index: 0, delta: text,
-          }));
+          out.push(`event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","sequence_number":${seq++},"item_id":${JSON.stringify(current.item.id)},"output_index":${current.index},"summary_index":0,"delta":${JSON.stringify(text)}}\n\n`);
           break;
         }
 
@@ -3892,8 +3901,9 @@ async function handleResponses(req, res) {
       };
       const writeEvents = async (evts) => {
         if (!started) { res.writeHead(200, SSE_HEADERS); started = true; }
-        for (const e2 of evts) res.write(e2);
-        await waitDrain(res);
+        let needDrain = false;
+        for (const e2 of evts) if (!res.write(e2)) needDrain = true;
+        if (needDrain) await waitDrain(res);
       };
 
       // The upstream returned 200: immediately send the response headers and response.created / response.in_progress downstream.
@@ -3931,11 +3941,13 @@ async function handleResponses(req, res) {
             buffer = lines.pop() || '';
           }
 
+          let pending = '';
           for (const line of lines) {
             const evts = translator.parseLine(line);
-            if (evts) await writeEvents(evts);
+            if (evts) for (const e2 of evts) pending += e2;
             if (translator.lastCcEvent) lastCcEvent = translator.lastCcEvent;
           }
+          if (pending) await writeEvents([pending]);
         }
 
         if (!aborted) {
