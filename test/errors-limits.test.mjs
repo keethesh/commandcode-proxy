@@ -108,7 +108,7 @@ test('默认上限放行多模态量级的请求（issue #7 场景，~9MB）', a
 test('CC_MAX_INFLIGHT 限流：超限返回 503 + Retry-After，且名额会释放', async () => {
   // 让上游把请求挂住，以便观察在途名额
   const s = await setup({ env: { CC_MAX_INFLIGHT: '1' },
-    onRequest: async (req, res) => { if (req.url === '/alpha/generate') await new Promise(r => setTimeout(r, 1200)); } });
+    onRequest: async (req, res) => { if (req.url === '/v1/generate') await new Promise(r => setTimeout(r, 1200)); } });
   try {
     const first = s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     await new Promise(r => setTimeout(r, 400));   // 确保第一个已占住名额
@@ -132,7 +132,7 @@ test('CC_MAX_INFLIGHT 限流：超限返回 503 + Retry-After，且名额会释�
 
 test('CC_MAX_INFLIGHT 不限制探活端点', async () => {
   const s = await setup({ env: { CC_MAX_INFLIGHT: '1' },
-    onRequest: async (req, res) => { if (req.url === '/alpha/generate') await new Promise(r => setTimeout(r, 1200)); } });
+    onRequest: async (req, res) => { if (req.url === '/v1/generate') await new Promise(r => setTimeout(r, 1200)); } });
   try {
     const first = s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     await new Promise(r => setTimeout(r, 400));
@@ -179,7 +179,7 @@ async function rotationSetup(exhaustedStatus, exhaustedBody) {
   const cwd = mkdtempSync(join(tmpdir(), 'ccp-rot-'));
   writeFileSync(join(cwd, 'config.json'), JSON.stringify({ fallbackApiKeys: ['user_good'] }));
   const s = await setup({ cwd, env: { HOME: cwd, CC_API_KEY: '', COMMAND_CODE_API_KEY: '' }, onRequest: (req, res) => {
-    if (req.url !== '/alpha/generate' || !(req.headers.authorization || '').includes('user_dead')) return false;
+    if (req.url !== '/v1/generate' || !(req.headers.authorization || '').includes('user_dead')) return false;
     res.writeHead(exhaustedStatus, { 'Content-Type': 'application/json' });
     res.end(exhaustedBody);
     return true;
@@ -227,15 +227,15 @@ test('优先用账期最早结束的可用 key；窗口超限的 key 排后', as
   const s = await setup({ cwd, env: { HOME: cwd, CC_API_KEY: '', COMMAND_CODE_API_KEY: '' }, onRequest: (req, res) => {
     const key = (req.headers.authorization || '').slice(7);
     const json = (o) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); return true; };
-    if (req.url === '/alpha/billing/subscriptions') return json({ data: { currentPeriodEnd: end[key] } });
-    if (req.url === '/alpha/billing/credits') return json({ credits: { monthlyCredits: 5 }, windowLimits: { limited: true,
+    if (req.url === '/v1/billing/subscriptions') return json({ data: { currentPeriodEnd: end[key] } });
+    if (req.url === '/v1/billing/credits') return json({ credits: { monthlyCredits: 5 }, windowLimits: { limited: true,
       fiveHour: { used: key === 'user_capped' ? 3 : 0, cap: 3 }, weekly: { used: 0, cap: 6 } } });
     return false;
   } });
   try {
     const body = { ...CHAT, stream: false };
     await s.proxy.post('/v1/chat/completions', body, { Authorization: 'Bearer user_late' });
-    for (let i = 0; i < 50 && s.mock.seen.filter(x => x.url === '/alpha/billing/subscriptions').length < 3; i++) await new Promise(r => setTimeout(r, 20));
+    for (let i = 0; i < 50 && s.mock.seen.filter(x => x.url === '/v1/billing/subscriptions').length < 3; i++) await new Promise(r => setTimeout(r, 20));
     await new Promise(r => setTimeout(r, 50));
     await s.proxy.post('/v1/chat/completions', body, { Authorization: 'Bearer user_late' });
     assert.equal(s.mock.lastGenerate().headers.authorization, 'Bearer user_soon');

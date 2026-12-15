@@ -212,11 +212,11 @@ function generateFingerprint(apiKey) {
   };
 }
 
-// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.53.1 源码）。
+// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.96.2 源码）。
 // 真机发的永远是「形状 + 版本号」自洽的组合；如果版本号跟着 npm 走而形状没变，
 // 就变成「自称最新版、却说旧方言」—— 这比版本号过期更容易被行为分析挑出来。
 // 因此这里报的是协议版本，npm 上更新了只告警、不自动改。
-const CC_PROTOCOL_VERSION = '1.53.1';
+const CC_PROTOCOL_VERSION = '1.96.2';
 let CC_VERSION = CC_PROTOCOL_VERSION;
 const CC_VERSION_REFRESH_MS = 24 * 60 * 60 * 1000; // 24h — 检查一次是否发生漂移
 
@@ -459,6 +459,7 @@ async function ensureInitialized(apiKey, signal) {
       // 是可直接观测的破绽。
       'User-Agent': 'cli',
       'x-cli-environment': 'production',
+      'x-cli-surface': 'cli',
       'Authorization': `Bearer ${apiKey}`,
       'x-command-code-version': CC_VERSION,
       ...(CFG.zdr ? { 'x-cmd-zdr': '1' } : {}),
@@ -466,7 +467,7 @@ async function ensureInitialized(apiKey, signal) {
     const fingerprint = state.fingerprint || {};
 
     await Promise.all([
-      upstreamFetch(`${CFG.apiBase}/alpha/fingerprint/record`, {
+      upstreamFetch(`${CFG.apiBase}/v1/fingerprint/record`, {
         method: 'POST', headers, signal,
         body: JSON.stringify(fingerprint),
       }).then(r => {
@@ -476,7 +477,7 @@ async function ensureInitialized(apiKey, signal) {
         if (e.name !== 'AbortError') log('warn', 'Fingerprint record error', { error: e.message });
       }),
 
-      upstreamFetch(`${CFG.apiBase}/alpha/lifecycle-events`, {
+      upstreamFetch(`${CFG.apiBase}/v1/lifecycle-events`, {
         method: 'POST', headers, signal,
         body: JSON.stringify({
           eventType: 'cli_session_exists',
@@ -630,7 +631,7 @@ function getDateStr() {
  */
 
 /**
- * /alpha/generate 的 9 键信封（threadId 由 forwardToCC 重排时插入）。
+ * /v1/generate 的 9 键信封（threadId 由 forwardToCC 重排时插入）。
  * @typedef {Object} CcRequestBody
  * @property {{ workingDir: string, date: string, environment: string, structure: string[],
  *   isGitRepo: boolean, currentBranch: string, mainBranch: string, gitStatus: string,
@@ -1487,7 +1488,7 @@ async function forwardWithKeyRotation(ccBody, firstKey, incomingHeaders, signal,
 }
 
 // ── 上游 HTTP(S) 代理（issue #18）────────────────────
-// 仅作用于发往 CC 上游的请求（/alpha/generate、/provider/v1/models）。
+// 仅作用于发往 CC 上游的请求（/v1/generate、/provider/v1/models?view=client）。
 // 本地监听、/health 与 npm registry 版本检查都不经过代理。
 //
 // 零依赖实现：自己建立 CONNECT 隧道，再用 node:https 复用同一个 socket，
@@ -1673,10 +1674,10 @@ let lastTopKey = null;
 
 async function fetchQuota(key) {
   const get = (p) => upstreamFetch(`${CFG.apiBase}${p}`, {
-    headers: { Authorization: `Bearer ${key}`, 'User-Agent': 'cli', 'x-command-code-version': CC_VERSION },
+    headers: { Authorization: `Bearer ${key}`, 'User-Agent': 'cli', 'x-command-code-version': CC_VERSION, 'x-cli-environment': 'production', 'x-cli-surface': 'cli' },
     signal: AbortSignal.timeout(10000),
   }).then(r => r.ok ? r.json() : null);
-  const [c, s] = await Promise.all([get('/alpha/billing/credits'), get('/alpha/billing/subscriptions')]);
+  const [c, s] = await Promise.all([get('/v1/billing/credits'), get('/v1/billing/subscriptions')]);
   if (!c?.credits) return null;
   const w = c.windowLimits || {};
   const over = (x) => x && (x.exceeded || x.used >= x.cap);
@@ -1708,7 +1709,7 @@ function orderByQuota(keys) {
 }
 
 async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCacheKey) {
-  const url = `${CFG.apiBase}/alpha/generate`;
+  const url = `${CFG.apiBase}/v1/generate`;
   const traceparent = generateTraceparent();
   const sessionId = getSessionId(incomingHeaders, apiKey, promptCacheKey, body);
   // CLI 的 toWireThreadId：只有合法 UUID 才放进信封，否则整个键省略。
@@ -1727,6 +1728,7 @@ async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCac
     'User-Agent': 'cli',
     'x-command-code-version': CC_VERSION,
     'x-cli-environment': 'production',
+    'x-cli-surface': 'cli',
     'x-project-slug': slugifyProjectPath(DEVICE_PROFILE.projectDir),
     'x-taste-learning': 'false',
     'x-session-id': sessionId,
@@ -3173,10 +3175,12 @@ async function fetchModels(apiKey) {
   try {
     if (!resolvedKey || !CFG.useProviderModels) throw new Error('Provider models disabled');
 
-    const response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models`, {
+    const response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models?view=client`, {
       headers: {
         'Authorization': `Bearer ${resolvedKey}`,
+        'accept': 'application/json',
         'x-cli-environment': 'production',
+        'x-cli-surface': 'cli',
         'x-command-code-version': CC_VERSION,
       },
       signal: AbortSignal.timeout(10000),

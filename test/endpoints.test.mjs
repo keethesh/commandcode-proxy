@@ -62,9 +62,9 @@ test('POST /v1/responses 流式：返回具名 SSE 事件', async () => {
   } finally { await s.close(); }
 });
 
-test('GET /v1/models 走 /provider/v1/models', async () => {
+test('GET /v1/models 走 /provider/v1/models?view=client', async () => {
   const s = await setup({ env: { CC_USE_PROVIDER_MODELS: 'true' }, onRequest: (req, res) => {
-    if (req.url === '/provider/v1/models') {
+    if (req.url === '/provider/v1/models?view=client') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ data: [{ id: 'test/model-1', object: 'model' }] }));
     }
