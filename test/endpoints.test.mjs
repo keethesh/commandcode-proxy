@@ -1,4 +1,4 @@
-// 端点契约：四个路由在正常路径下的行为。
+// Endpoint contracts: success-path behavior for the four routes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup } from './helpers.mjs';
@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-test('POST /v1/chat/completions 流式：返回 OpenAI SSE 且内容正确', async () => {
+test('POST /v1/chat/completions streaming: returns OpenAI SSE with the expected content', async () => {
   const s = await setup();
   try {
     const r = await s.proxy.post('/v1/chat/completions',
@@ -15,12 +15,12 @@ test('POST /v1/chat/completions 流式：返回 OpenAI SSE 且内容正确', asy
     assert.equal(r.status, 200);
     const text = await r.text();
     assert.match(text, /data: /);
-    assert.ok(text.includes('hello'), 'SSE 应包含上游 text-delta 的内容');
-    assert.match(text, /\[DONE\]/, '流应以 [DONE] 结束');
+    assert.ok(text.includes('hello'), 'SSE should include the upstream text-delta content');
+    assert.match(text, /\[DONE\]/, 'The stream should end with [DONE]');
   } finally { await s.close(); }
 });
 
-test('POST /v1/chat/completions 非流式：返回 chat.completion 对象', async () => {
+test('POST /v1/chat/completions non-streaming: returns a chat.completion object', async () => {
   const s = await setup();
   try {
     const r = await s.proxy.post('/v1/chat/completions',
@@ -30,11 +30,11 @@ test('POST /v1/chat/completions 非流式：返回 chat.completion 对象', asyn
     const j = await r.json();
     assert.equal(j.object, 'chat.completion');
     assert.equal(j.choices[0].message.content, 'hello');
-    assert.ok(j.usage, 'usage 必须存在');
+    assert.ok(j.usage, 'usage must be present');
   } finally { await s.close(); }
 });
 
-test('POST /v1/messages 流式：返回 Anthropic SSE 事件序列', async () => {
+test('POST /v1/messages streaming: returns a sequence of Anthropic SSE events', async () => {
   const s = await setup();
   try {
     const r = await s.proxy.post('/v1/messages',
@@ -43,12 +43,12 @@ test('POST /v1/messages 流式：返回 Anthropic SSE 事件序列', async () =>
     assert.equal(r.status, 200);
     const text = await r.text();
     for (const ev of ['message_start', 'content_block_start', 'message_stop']) {
-      assert.ok(text.includes(ev), 'Anthropic SSE 应包含 ' + ev);
+      assert.ok(text.includes(ev), 'Anthropic SSE should include ' + ev);
     }
   } finally { await s.close(); }
 });
 
-test('POST /v1/responses 流式：返回具名 SSE 事件', async () => {
+test('POST /v1/responses streaming: returns named SSE events', async () => {
   const s = await setup();
   try {
     const r = await s.proxy.post('/v1/responses',
@@ -56,13 +56,13 @@ test('POST /v1/responses 流式：返回具名 SSE 事件', async () => {
       { Authorization: 'Bearer user_test' });
     assert.equal(r.status, 200);
     const text = await r.text();
-    assert.ok(text.includes('response.completed'), '应包含 response.completed');
-    // 规范要求每个事件都带 sequence_number
-    assert.ok(text.includes('sequence_number'), '每个事件都必须带 sequence_number');
+    assert.ok(text.includes('response.completed'), 'Should include response.completed');
+    // The spec requires sequence_number on every event.
+    assert.ok(text.includes('sequence_number'), 'Every event must include sequence_number');
   } finally { await s.close(); }
 });
 
-test('GET /v1/models 走 /provider/v1/models?view=client', async () => {
+test('GET /v1/models uses /provider/v1/models?view=client', async () => {
   const s = await setup({ env: { CC_USE_PROVIDER_MODELS: 'true' }, onRequest: (req, res) => {
     if (req.url === '/provider/v1/models?view=client') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -78,17 +78,17 @@ test('GET /v1/models 走 /provider/v1/models?view=client', async () => {
   } finally { await s.close(); }
 });
 
-test('GET /health 与 / 返回存活状态', async () => {
+test('GET /health and / report liveness', async () => {
   const s = await setup();
   try {
     for (const path of ['/health', '/']) {
       const r = await s.proxy.get(path);
-      assert.equal(r.status, 200, path + ' 应返回 200');
+      assert.equal(r.status, 200, path + ' should return 200');
     }
   } finally { await s.close(); }
 });
 
-test('未知路由返回 404', async () => {
+test('Unknown routes return 404', async () => {
   const s = await setup();
   try {
     const r = await s.proxy.get('/nope');
@@ -96,8 +96,8 @@ test('未知路由返回 404', async () => {
   } finally { await s.close(); }
 });
 
-test('缺少 API key 且无任何 fallback key 时返回 401', async () => {
-  // 隔离：fallback 链会读 config.json、CC_API_KEY 与 ~/.commandcode/auth.json，宿主机上有就不会 401
+test('Returns 401 when no API key or fallback key is available', async () => {
+  // Isolate the test from host keys in config.json, CC_API_KEY, and ~/.commandcode/auth.json.
   const dir = mkdtempSync(join(tmpdir(), 'ccp-nokey-'));
   writeFileSync(join(dir, 'config.json'), '{}');
   const s = await setup({ cwd: dir, env: { HOME: dir, CC_API_KEY: '', COMMAND_CODE_API_KEY: '' } });

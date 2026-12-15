@@ -1,4 +1,4 @@
-// 错误映射 + 请求体上限 + 在途上限。
+// Error mapping, request body limits, and in-flight request limits.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup } from './helpers.mjs';
@@ -9,39 +9,39 @@ import { join } from 'node:path';
 const AUTH = { Authorization: 'Bearer user_test' };
 const CHAT = { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] };
 
-// CC_STATUS_MAP 的语义契约（逐条来自 proxy.mjs 的映射表）：
-//   400/401/404 原样透传；422 -> 400；403 -> 401；402 -> 429（payment → rate limit）
-//   500/502 -> 502；503 -> 503；未列出的状态 -> 502 upstream_error
+// CC_STATUS_MAP contract, from the mapping table in proxy.mjs:
+//   400/401/404 pass through; 422 -> 400; 403 -> 401; 402 -> 429 (payment → rate limit)
+//   500/502 -> 502; 503 -> 503; unlisted statuses -> 502 upstream_error
 const MAPPING = [
   [400, 400], [401, 401], [404, 404],
   [422, 400], [403, 401], [402, 429],
   [500, 502], [502, 502], [503, 503],
-  [418, 502],   // 未在表中 → upstream_error
+  [418, 502],   // Unlisted status → upstream_error
 ];
 
 for (const [upstream, expected] of MAPPING) {
-  test('状态映射：上游 ' + upstream + ' -> 下游 ' + expected, async () => {
+  test('Status mapping: upstream ' + upstream + ' -> downstream ' + expected, async () => {
     const s = await setup({ status: upstream, errorBody: JSON.stringify({ error: { message: 'mock' } }) });
     try {
       const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
-      assert.equal(r.status, expected, '上游 ' + upstream + ' 应映射为 ' + expected);
+      assert.equal(r.status, expected, 'Upstream ' + upstream + ' must map to ' + expected);
       const j = await r.json();
-      assert.ok(j.error && j.error.type, '响应体应含 error.type');
+      assert.ok(j.error && j.error.type, 'The response body must include error.type');
     } finally { await s.close(); }
   });
 }
 
-test('上游 402（payment required）映射为 402 insufficient_quota，让 OMP 直接轮换凭证', async () => {
+test('Upstream 402 (payment required) maps to 402 insufficient_quota so OMP rotates credentials immediately', async () => {
   const s = await setup({ status: 402, errorBody: JSON.stringify({ error: { message: 'insufficient credits' } }) });
   try {
     const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
-    assert.equal(r.status, 402, '402 不在 OMP 本地重试集合内，会直接触发凭证轮换');
+    assert.equal(r.status, 402, 'OMP rotates credentials immediately because 402 is not locally retryable');
     const j = await r.json();
-    assert.match(j.error.message, /insufficient credits/, '上游错误体应透传进 message');
+    assert.match(j.error.message, /insufficient credits/, 'Pass the upstream error body through in message');
   } finally { await s.close(); }
 });
 
-test('上游 429 映射为 rate_limit_error 并带 retry_after', async () => {
+test('Upstream 429 maps to rate_limit_error and includes retry_after', async () => {
   const s = await setup({ status: 429, errorBody: JSON.stringify({ error: { message: 'slow down' } }) });
   try {
     const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
@@ -51,26 +51,26 @@ test('上游 429 映射为 rate_limit_error 并带 retry_after', async () => {
   } finally { await s.close(); }
 });
 
-test('上游 5xx 映射为 502/503 类服务端错误', async () => {
+test('Upstream 5xx maps to a 502 or 503 server error', async () => {
   const s = await setup({ status: 500, errorBody: JSON.stringify({ error: { message: 'boom' } }) });
   try {
     const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
-    assert.ok(r.status >= 500, '上游 500 应映射成 5xx，实际 ' + r.status);
+    assert.ok(r.status >= 500, 'Upstream 500 must map to a 5xx status; got ' + r.status);
   } finally { await s.close(); }
 });
 
-test('Anthropic 端点：上游错误以 Anthropic 错误体返回', async () => {
+test('The Anthropic endpoint returns upstream errors in Anthropic format', async () => {
   const s = await setup({ status: 429, errorBody: JSON.stringify({ error: { message: 'slow down' } }) });
   try {
     const r = await s.proxy.post('/v1/messages',
       { model: 'm', max_tokens: 10, stream: true, messages: [{ role: 'user', content: 'hi' }] },
       { 'x-api-key': 'user_test' });
     const j = await r.json();
-    assert.ok(j.error || j.type, 'Anthropic 错误体应有 error 或 type 字段');
+    assert.ok(j.error || j.type, 'The Anthropic error body must include error or type');
   } finally { await s.close(); }
 });
 
-test('非法 JSON 请求体返回 400', async () => {
+test('An invalid JSON request body returns 400', async () => {
   const s = await setup();
   try {
     const r = await s.proxy.post('/v1/chat/completions', '{not json', AUTH);
@@ -78,76 +78,76 @@ test('非法 JSON 请求体返回 400', async () => {
   } finally { await s.close(); }
 });
 
-test('超过 CC_MAX_BODY_MB 的请求返回 413，且之后小请求仍可用', async () => {
+test('Requests over CC_MAX_BODY_MB return 413 without breaking subsequent small requests', async () => {
   const s = await setup({ env: { CC_MAX_BODY_MB: '1' } });
   try {
     const big = JSON.stringify({ model: 'm', stream: true,
       messages: [{ role: 'user', content: 'x'.repeat(2 * 1024 * 1024) }] });
     const r1 = await s.proxy.post('/v1/chat/completions', big, AUTH);
-    assert.equal(r1.status, 413, '超限请求应返回 413（而非直接 reset）');
+    assert.equal(r1.status, 413, 'Return 413 for oversized requests instead of resetting the connection');
 
-    // issue #7：超限后连接必须保持可排空，后续请求不受影响
+    // Issue #7: Drain the oversized request without breaking subsequent requests.
     const r2 = await s.proxy.post('/v1/chat/completions',
       { model: 'm', stream: true, messages: [{ role: 'user', content: 'small' }] }, AUTH);
-    assert.equal(r2.status, 200, '超限拒绝后小请求仍应正常');
+    assert.equal(r2.status, 200, 'Small requests must still work after an oversized request is rejected');
     await r2.text();
   } finally { await s.close(); }
 });
 
-test('默认上限放行多模态量级的请求（issue #7 场景，~9MB）', async () => {
+test('The default limit allows multimodal-sized requests (issue #7, ~9MB)', async () => {
   const s = await setup();
   try {
     const body = JSON.stringify({ model: 'm', stream: true,
       messages: [{ role: 'user', content: 'x'.repeat(9 * 1024 * 1024) }] });
     const r = await s.proxy.post('/v1/chat/completions', body, AUTH);
-    assert.equal(r.status, 200, '默认 100MB 上限必须容纳 #7 的多模态长会话');
+    assert.equal(r.status, 200, 'The default 100MB limit must accommodate the long multimodal session from #7');
     await r.text();
   } finally { await s.close(); }
 });
 
-test('CC_MAX_INFLIGHT 限流：超限返回 503 + Retry-After，且名额会释放', async () => {
-  // 让上游把请求挂住，以便观察在途名额
+test('CC_MAX_INFLIGHT returns 503 with Retry-After at capacity and releases slots', async () => {
+  // Stall the upstream request so it holds an in-flight slot.
   const s = await setup({ env: { CC_MAX_INFLIGHT: '1' },
     onRequest: async (req, res) => { if (req.url === '/v1/generate') await new Promise(r => setTimeout(r, 1200)); } });
   try {
     const first = s.proxy.post('/v1/chat/completions', CHAT, AUTH);
-    await new Promise(r => setTimeout(r, 400));   // 确保第一个已占住名额
+    await new Promise(r => setTimeout(r, 400));   // Let the first request take the slot
 
     const r2 = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
-    assert.equal(r2.status, 503, '超出在途上限应返回 503');
-    assert.equal(r2.headers.get('retry-after'), '5', '应带 Retry-After');
+    assert.equal(r2.status, 503, 'Return 503 when the in-flight limit is exceeded');
+    assert.equal(r2.headers.get('retry-after'), '5', 'Include Retry-After');
     const j = await r2.json();
     assert.equal(j.error.type, 'server_busy');
 
     const r1 = await first;
-    assert.equal(r1.status, 200, '已占住名额的请求应正常完成');
+    assert.equal(r1.status, 200, 'The request holding the slot must complete normally');
     await r1.text();
 
-    // 名额释放后新请求应通行
+    // Admit a new request once the slot is free.
     const r3 = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
-    assert.equal(r3.status, 200, '名额释放后应恢复通行');
+    assert.equal(r3.status, 200, 'Accept new requests once the slot is free');
     await r3.text();
   } finally { await s.close(); }
 });
 
-test('CC_MAX_INFLIGHT 不限制探活端点', async () => {
+test('CC_MAX_INFLIGHT does not restrict health endpoints', async () => {
   const s = await setup({ env: { CC_MAX_INFLIGHT: '1' },
     onRequest: async (req, res) => { if (req.url === '/v1/generate') await new Promise(r => setTimeout(r, 1200)); } });
   try {
     const first = s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     await new Promise(r => setTimeout(r, 400));
-    // 探活端点被占满时仍必须可用，否则编排系统会误判容器已死
+    // Health endpoints must stay available at capacity so the orchestrator doesn't mark the container dead.
     for (const path of ['/health', '/']) {
       const r = await s.proxy.get(path);
-      assert.equal(r.status, 200, path + ' 不应受在途上限影响');
+      assert.equal(r.status, 200, path + ' must not be affected by the in-flight limit');
     }
     const r1 = await first; await r1.text();
   } finally { await s.close(); }
 });
 
-// 413 只报上限等于让人去猜。这条断言锁住"必须报出实际体积"，
-// 客户端才能判断是该拆请求还是该去申请提额。
-test('413 报错包含实际请求体积（客户端要知道超了多少）', async () => {
+// A 413 must report the actual request size as well as the limit,
+// so clients can decide whether to split the request or ask for a higher limit.
+test('A 413 error includes the actual request size so clients can see how far over the limit they are', async () => {
   const s = await setup({ env: { CC_MAX_BODY_MB: '1' } });
   try {
     const body = JSON.stringify({ model: 'm', stream: true,
@@ -157,21 +157,21 @@ test('413 报错包含实际请求体积（客户端要知道超了多少）', a
     const j = await r.json();
     assert.match(j.error.message, /exceeds 1MB limit/);
     assert.match(j.error.message, /body is \d+\.\d+MB/,
-      '必须报出实际体积，不能只说上限。实际消息：' + j.error.message);
+      'Report the actual request size as well as the limit. Actual message: ' + j.error.message);
 
-    // 日志是经 stdout 异步送到测试进程的，可能晚于 HTTP 响应到达 ——
-    // 直接断言会在快机器上偶发失败（实测 Node 20/22 失败、18 通过）。
-    // 轮询到有界超时，既保留这条覆盖又不引入竞态。
+    // Logs arrive asynchronously over stdout and can trail the HTTP response.
+    // An immediate assertion can flake on fast machines (observed on Node 20/22, not 18).
+    // Poll with a deadline to keep coverage without racing log delivery.
     let sawLog = false;
     for (let i = 0; i < 40 && !sawLog; i++) {
       sawLog = s.proxy.logs().includes('Request body rejected (too large)');
       if (!sawLog) await new Promise(r => setTimeout(r, 50));
     }
-    assert.ok(sawLog, '应有一条可 grep 的 warn 日志，便于运维统计实际体积分布');
+    assert.ok(sawLog, 'Log a searchable warning so operators can track request size distributions');
   } finally { await s.close(); }
 });
 
-// 用量耗尽的 key 自动换下一个 fallback key：CC 周限额是 HTTP 429 RATE_LIMITED（不是 400/402）
+// Rotate to the next fallback key when quota runs out. CC's weekly limit returns HTTP 429 RATE_LIMITED, not 400/402.
 const WEEKLY = JSON.stringify({ success: false, error: { code: 'RATE_LIMITED', status: 429,
   message: "You've reached your weekly usage limit for your plan." } });
 
@@ -191,17 +191,17 @@ async function rotationSetup(exhaustedStatus, exhaustedBody) {
 
 for (const [status, body, label] of [[429, WEEKLY, '429 weekly usage limit'],
   [400, JSON.stringify({ error: { message: 'insufficient credits' } }), '400 insufficient credits']]) {
-  test('额度耗尽（' + label + '）时轮换到 fallback key 并成功', async () => {
+  test('Requests succeed by rotating to a fallback key when quota runs out (' + label + ')', async () => {
     const s = await rotationSetup(status, body);
     try {
       const r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: false }, { Authorization: 'Bearer user_dead' });
       assert.equal(r.status, 200, await r.clone().text());
-      assert.equal(s.mock.generateCount(), 2, '先撞耗尽的 key，再换 fallback key');
+      assert.equal(s.mock.generateCount(), 2, 'Try the exhausted key first, then use the fallback key');
     } finally { await s.close(); }
   });
 }
 
-test('普通 429 限流（非额度）不轮换 key', async () => {
+test('An ordinary 429 rate limit unrelated to quota does not rotate keys', async () => {
   const s = await rotationSetup(429, JSON.stringify({ error: { message: 'slow down' } }));
   try {
     const r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: false }, { Authorization: 'Bearer user_dead' });
@@ -210,17 +210,17 @@ test('普通 429 限流（非额度）不轮换 key', async () => {
   } finally { await s.close(); }
 });
 
-test('耗尽的 key 在 TTL 内被跳过，不会每个请求都先撞一遍', async () => {
+test('Skip exhausted keys during their TTL instead of trying them on every request', async () => {
   const s = await rotationSetup(429, WEEKLY);
   try {
     const body = { ...CHAT, stream: false };
     await s.proxy.post('/v1/chat/completions', body, { Authorization: 'Bearer user_dead' });
     await s.proxy.post('/v1/chat/completions', body, { Authorization: 'Bearer user_dead' });
-    assert.equal(s.mock.generateCount(), 3, '第 1 次 2 跳，第 2 次直接用 fallback（1 跳）');
+    assert.equal(s.mock.generateCount(), 3, 'Two calls for the first request, then one direct call with the fallback key');
   } finally { await s.close(); }
 });
 
-test('优先用账期最早结束的可用 key；窗口超限的 key 排后', async () => {
+test('Prefer available keys with the earliest billing period end and rank keys over the window limit last', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'ccp-edf-'));
   writeFileSync(join(cwd, 'config.json'), JSON.stringify({ fallbackApiKeys: ['user_late', 'user_capped', 'user_soon'] }));
   const end = { user_late: '2099-01-01T00:00:00Z', user_capped: '2000-01-01T00:00:00Z', user_soon: '2098-01-01T00:00:00Z' };

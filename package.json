@@ -2,7 +2,7 @@
   "name": "commandcode-proxy",
   "version": "1.0.0",
   "type": "module",
-  "description": "Command Code → OpenAI 兼容代理",
+  "description": "Command Code → OpenAI-compatible proxy",
   "license": "MIT",
   "main": "proxy.mjs",
   "scripts": {

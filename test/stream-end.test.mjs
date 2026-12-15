@@ -1,10 +1,10 @@
-// issue #38：上游「没有正常走完」的四种情形都必须如实上报，不能谎报成功。
-// 对齐 CLI（command-code@1.54.0 dist/cli.mjs）：
-//   normalizeStopReason2 把 max_output_tokens / model_context_window_exceeded 归到 max_tokens
-//   isNetworkFailureFinish 把 network/connection/upstream-error 当成可重试的 502
-//   没有 finish 事件 → "Stream ended unexpectedly before completion (no finish event)"
-//   pause_turn → CLI 靠自动续写吸收掉，代理不续写就必须原样透出
-//   finishReason=error（provider 空响应）→ 非 OpenAI 值，不能透出；按可重试 502 上报
+// Issue #38: Report all four forms of upstream non-completion without claiming success.
+// Match the CLI (command-code@1.54.0 dist/cli.mjs):
+//   normalizeStopReason2 maps max_output_tokens / model_context_window_exceeded to max_tokens
+//   isNetworkFailureFinish treats network/connection/upstream-error as a retryable 502
+//   No finish event → "Stream ended unexpectedly before completion (no finish event)"
+//   pause_turn → the CLI auto-continues; the proxy must pass it through if it doesn't continue
+//   finishReason=error (empty provider response) → report a retryable 502; not a valid OpenAI value
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup } from './helpers.mjs';
@@ -12,7 +12,7 @@ import { setup } from './helpers.mjs';
 const AUTH = { Authorization: 'Bearer user_test' };
 const CHAT = { model: 'm', messages: [{ role: 'user', content: 'hi' }] };
 
-/** 造一段以给定 finishReason 收尾的 CC NDJSON */
+/** Build a CC NDJSON stream ending with the given finishReason. */
 const withFinish = (reason) => [
   '{"type":"text-start"}',
   '{"type":"text-delta","text":"partial"}',
@@ -20,7 +20,7 @@ const withFinish = (reason) => [
   `{"type":"finish","finishReason":"${reason}","totalUsage":{"inputTokens":9,"outputTokens":3}}`,
 ];
 
-/** 造一段**没有 finish 事件**就结束的 CC NDJSON（模拟上游中途被切断） */
+/** Build a CC NDJSON stream with no finish event to simulate an upstream disconnect. */
 const NO_FINISH = [
   '{"type":"text-start"}',
   '{"type":"text-delta","text":"partial"}',
@@ -41,27 +41,27 @@ async function responsesNonStream(s) {
   return { status: r.status, json: await r.json() };
 }
 
-// ── ① 截断类 finishReason 必须报成「截断」 ────────────────
+// ── 1. Report truncation finish reasons as truncation ──────────
 
-test('#38 chat：max_output_tokens 报 finish_reason=length（原实现透出非法值）', async () => {
+test('#38 chat: max_output_tokens maps to finish_reason=length instead of an invalid value', async () => {
   const s = await setup({ ndjson: withFinish('max_output_tokens') });
   try {
     const { json } = await openaiNonStream(s);
     assert.equal(json.choices[0].finish_reason, 'length',
-      'max_output_tokens 是「输出被截断」，必须归到 length，不能原样透出');
+      'max_output_tokens means truncated output and must map to length');
   } finally { await s.close(); }
 });
 
-test('#38 messages：model_context_window_exceeded 报 stop_reason=max_tokens（原先谎报 end_turn）', async () => {
+test('#38 messages: model_context_window_exceeded maps to stop_reason=max_tokens instead of end_turn', async () => {
   const s = await setup({ ndjson: withFinish('model_context_window_exceeded') });
   try {
     const { json } = await anthropicNonStream(s);
     assert.equal(json.stop_reason, 'max_tokens',
-      '上下文撑爆意味着回答没写完，报 end_turn 会让下游以为模型自己说完了');
+      'Exceeding the context window cuts off the answer; end_turn would imply normal completion');
   } finally { await s.close(); }
 });
 
-test('#38 responses：max_output_tokens 报 status=incomplete', async () => {
+test('#38 responses: max_output_tokens maps to status=incomplete', async () => {
   const s = await setup({ ndjson: withFinish('max_output_tokens') });
   try {
     const { json } = await responsesNonStream(s);
@@ -70,28 +70,28 @@ test('#38 responses：max_output_tokens 报 status=incomplete', async () => {
   } finally { await s.close(); }
 });
 
-// ── ② pause_turn 不能被吞掉 ──────────────────────────────
+// ── 2. Preserve the meaning of pause_turn ─────────────────────
 
-test('#38 messages：pause_turn 原样透出（Anthropic 原生枚举，表示后面还有内容）', async () => {
+test('#38 messages: pass through the native Anthropic pause_turn value to signal more content', async () => {
   const s = await setup({ ndjson: withFinish('pause_turn') });
   try {
     const { json } = await anthropicNonStream(s);
     assert.equal(json.stop_reason, 'pause_turn',
-      'pause_turn 折成 end_turn 就是把半截回答谎报成完整的');
+      'Mapping pause_turn to end_turn would mark an unfinished answer as complete');
   } finally { await s.close(); }
 });
 
-test('#38 chat：pause_turn 折成 length（OpenAI 没有对应枚举，但不能折成 stop）', async () => {
+test('#38 chat: map pause_turn to length, not stop, since OpenAI has no equivalent', async () => {
   const s = await setup({ ndjson: withFinish('pause_turn') });
   try {
     const { json } = await openaiNonStream(s);
     assert.equal(json.choices[0].finish_reason, 'length',
-      'OpenAI 的 finish_reason 只有 stop|length|tool_calls|content_filter|function_call；' +
-      '折成 length 至少有「输出不完整」的含义，折成 stop 是谎报完成');
+      'OpenAI finish_reason only supports stop|length|tool_calls|content_filter|function_call; ' +
+      'length signals incomplete output, while stop would imply normal completion');
   } finally { await s.close(); }
 });
 
-test('#38 responses：pause_turn 报 status=incomplete', async () => {
+test('#38 responses: pause_turn maps to status=incomplete', async () => {
   const s = await setup({ ndjson: withFinish('pause_turn') });
   try {
     const { json } = await responsesNonStream(s);
@@ -100,19 +100,19 @@ test('#38 responses：pause_turn 报 status=incomplete', async () => {
   } finally { await s.close(); }
 });
 
-// ── ③ provider 报连接失败 ────────────────────────────────
+// ── 3. Provider reports a connection failure ──────────────────
 
-test('#38 chat：network-error 报 502 可重试（对齐 isNetworkFailureFinish）', async () => {
+test('#38 chat: network-error returns a retryable 502, matching isNetworkFailureFinish', async () => {
   const s = await setup({ ndjson: withFinish('network-error') });
   try {
     const { status, json } = await openaiNonStream(s);
-    assert.equal(status, 502, 'CLI 对这一族一律抛可重试的 502');
+    assert.equal(status, 502, 'The CLI treats this family of failures as retryable 502s');
     assert.equal(json.error.type, 'upstream_error');
     assert.equal(json.retry_after, 10);
   } finally { await s.close(); }
 });
 
-test('#38 messages：connection-error 报 502 可重试', async () => {
+test('#38 messages: connection-error returns a retryable 502', async () => {
   const s = await setup({ ndjson: withFinish('connection_error') });
   try {
     const { status, json } = await anthropicNonStream(s);
@@ -121,19 +121,19 @@ test('#38 messages：connection-error 报 502 可重试', async () => {
   } finally { await s.close(); }
 });
 
-// ── ④ 根本没有 finish 事件 ───────────────────────────────
+// ── 4. No finish event at all ─────────────────────────────────
 
-test('#38 chat：无 finish 事件 → 502（而不是 200 + 一个沉默的短回答）', async () => {
+test('#38 chat: no finish event returns a 502 instead of a 200 with a silently shortened answer', async () => {
   const s = await setup({ ndjson: NO_FINISH });
   try {
     const { status, json } = await openaiNonStream(s);
-    assert.equal(status, 502, '流被切断时 CLI 抛 "no finish event" 的可重试 502');
+    assert.equal(status, 502, 'When a stream is cut off, the CLI reports a retryable 502 with "no finish event"');
     assert.equal(json.error.type, 'upstream_error');
     assert.match(json.error.message, /no finish event/);
   } finally { await s.close(); }
 });
 
-test('#38 messages：无 finish 事件 → 502', async () => {
+test('#38 messages: no finish event returns a 502', async () => {
   const s = await setup({ ndjson: NO_FINISH });
   try {
     const { status, json } = await anthropicNonStream(s);
@@ -142,7 +142,7 @@ test('#38 messages：无 finish 事件 → 502', async () => {
   } finally { await s.close(); }
 });
 
-test('#38 responses：无 finish 事件 → 502', async () => {
+test('#38 responses: no finish event returns a 502', async () => {
   const s = await setup({ ndjson: NO_FINISH });
   try {
     const { status } = await responsesNonStream(s);
@@ -150,34 +150,34 @@ test('#38 responses：无 finish 事件 → 502', async () => {
   } finally { await s.close(); }
 });
 
-// ── ⑤ 流式路径同样不能补一个假的结束时 ────────────────────
+// ── 5. Streaming paths must not fake completion either ────────
 
-test('#38 messages 流式：无 finish 事件 → 发 event: error，且不发 message_stop', async () => {
+test('#38 streaming messages: no finish event emits event: error without message_stop', async () => {
   const s = await setup({ ndjson: NO_FINISH });
   try {
     const r = await s.proxy.post('/v1/messages',
       { model: 'm', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] },
       { 'x-api-key': 'user_test' });
     const text = await r.text();
-    assert.ok(text.includes('event: error'), '必须显式报错');
+    assert.ok(text.includes('event: error'), 'Report the error explicitly');
     assert.ok(!text.includes('event: message_stop'),
-      '不能补 message_stop —— 那等于告诉下游「这一轮正常结束了」');
+      'Do not send message_stop because it would signal normal completion');
   } finally { await s.close(); }
 });
 
-test('#38 chat 流式：无 finish 事件 → 发 error 对象，且不发 [DONE]', async () => {
+test('#38 streaming chat: no finish event emits an error object without [DONE]', async () => {
   const s = await setup({ ndjson: NO_FINISH });
   try {
     const r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, AUTH);
     const text = await r.text();
-    assert.ok(text.includes('upstream_error'), '必须显式报错');
-    assert.ok(!text.includes('[DONE]'), '发了 [DONE] 就等于谎报流正常结束');
+    assert.ok(text.includes('upstream_error'), 'Report the error explicitly');
+    assert.ok(!text.includes('[DONE]'), 'Sending [DONE] would falsely signal normal completion');
   } finally { await s.close(); }
 });
 
-// ── ⑥ 正常结束不能被误伤 ─────────────────────────────────
+// ── 6. Preserve normal completion ─────────────────────────────
 
-test('#38 回归：正常 finish 仍照常完成（三种协议）', async () => {
+test('#38 regression: normal finish still completes across all three protocols', async () => {
   const s = await setup({ ndjson: withFinish('stop') });
   try {
     const o = await openaiNonStream(s);
@@ -194,7 +194,7 @@ test('#38 回归：正常 finish 仍照常完成（三种协议）', async () =>
   } finally { await s.close(); }
 });
 
-test('#38 回归：tool-calls 仍报 tool_use / tool_calls', async () => {
+test('#38 regression: tool-calls still maps to tool_use / tool_calls', async () => {
   const s = await setup({ ndjson: withFinish('tool-calls') });
   try {
     const o = await openaiNonStream(s);
@@ -204,11 +204,11 @@ test('#38 回归：tool-calls 仍报 tool_use / tool_calls', async () => {
   } finally { await s.close(); }
 });
 
-// 回归：#38 排查期间发现的日志噪音。上游每个响应都会发一串无内容事件
-// （text-start / text-end / start / start-step / reasoning-start / reasoning-end /
-//  provider-metadata / tool-input-* / tool-error）。三条非流式路径原先缺少静默列表，
-// 全部掉进 default 打成 'Unknown CC event type'，线上刷屏并把真正的错误淹掉。
-test('标准 NDJSON 序列不产生任何 Unknown CC event type 警告（三协议 × 流式/非流式）', async () => {
+// Regression from #38: every upstream response includes content-free events
+// (text-start / text-end / start / start-step / reasoning-start / reasoning-end /
+//  provider-metadata / tool-input-* / tool-error). All three non-streaming paths lacked an ignore list,
+// so the default 'Unknown CC event type' warnings drowned out real errors in production.
+test('Standard NDJSON emits no Unknown CC event type warnings in streaming or non-streaming mode across all three protocols', async () => {
   const s = await setup();
   try {
     const chat = { model: 'm', messages: [{ role: 'user', content: 'hi' }] };
@@ -222,16 +222,16 @@ test('标准 NDJSON 序列不产生任何 Unknown CC event type 警告（三协�
 
     const logs = s.proxy.logs();
     assert.ok(!logs.includes('Unknown CC event type'),
-      '不应出现 Unknown CC event type 警告，实际日志片段：\n' +
+      'Unexpected Unknown CC event type warnings in logs:\n' +
       logs.split('\n').filter(l => l.includes('Unknown CC')).join('\n'));
   } finally { await s.close(); }
 });
 
 
-// 上游 error 事件自带 statusCode 时必须用它 —— CLI 的 readStreamErrorEvent 读的就是这个字段，
-// 取值链是 parseEmbeddedErrorJSON(message)?.status ?? error.statusCode ?? null。
-// 原实现只看 message 里的 "<NNN>" 前缀，statusCode 全被丢掉 → 429/503 塌成 502。
-test('#38 error 事件带 statusCode 时按其映射（429 而非 502）', async () => {
+// Use statusCode when the upstream error event includes it, as the CLI's readStreamErrorEvent does.
+// The lookup order is parseEmbeddedErrorJSON(message)?.status ?? error.statusCode ?? null.
+// Previously only the "<NNN>" message prefix was read, turning 429 and 503 into 502.
+test('#38 map statusCode from the error event to 429 instead of 502', async () => {
   const s = await setup({ ndjson: [
     '{"type":"text-start"}',
     '{"type":"text-delta","text":"partial"}',
@@ -240,13 +240,13 @@ test('#38 error 事件带 statusCode 时按其映射（429 而非 502）', async
   try {
     const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     const j = await r.json();
-    assert.equal(r.status, 429, 'statusCode 是上游给的，不能抹成 502');
+    assert.equal(r.status, 429, 'Honor the upstream statusCode instead of replacing it with 502');
     assert.equal(j.error.type, 'rate_limit_error');
-    assert.equal(j.retry_after, 30, '429 要带退避提示，否则客户端不知道等多久');
+    assert.equal(j.retry_after, 30, 'A 429 must tell the client how long to wait before retrying');
   } finally { await s.close(); }
 });
 
-test('#38 error 事件带 statusCode 时按其映射（503 而非 502）', async () => {
+test('#38 map statusCode from the error event to 503 instead of 502', async () => {
   const s = await setup({ ndjson: [
     '{"type":"text-start"}',
     '{"type":"error","error":{"message":"service unavailable","statusCode":503}}',
@@ -257,7 +257,7 @@ test('#38 error 事件带 statusCode 时按其映射（503 而非 502）', async
   } finally { await s.close(); }
 });
 
-test('#38 error 事件没有 statusCode 时仍回落 502（保持原行为）', async () => {
+test('#38 error events without statusCode still fall back to 502', async () => {
   const s = await setup({ ndjson: [
     '{"type":"text-start"}',
     '{"type":"error","error":{"message":"something broke"}}',
@@ -268,63 +268,63 @@ test('#38 error 事件没有 statusCode 时仍回落 502（保持原行为）', 
   } finally { await s.close(); }
 });
 
-test('#38 message 里的 "<NNN>" 前缀优先于 statusCode（对齐 CLI 的取值链）', async () => {
+test('#38 the "<NNN>" message prefix takes precedence over statusCode, matching the CLI', async () => {
   const s = await setup({ ndjson: [
     '{"type":"text-start"}',
     '{"type":"error","error":{"message":"<400> bad request","statusCode":503}}',
   ] });
   try {
     const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
-    assert.equal(r.status, 400, '<NNN> 前缀是最优先的取值来源');
+    assert.equal(r.status, 400, 'The <NNN> prefix is the first source for the status');
   } finally { await s.close(); }
 });
 
 
-// 流空闲超时后必须以 end() 收尾。原先走的是 res.write(err) 紧跟 res.destroy()：
-// write 是异步的，destroy 会把未刷出的缓冲丢掉并发 RST，反向代理那里就是
-// "upstream prematurely closed connection" → 502，或者客户端看到 connection error。
-// 断言方式：客户端必须能**完整读到**已产生的 delta 与超时错误事件 —— destroy 会让
-// 这条读挂掉（ECONNRESET / 截断），end 则正常收束。
-test('流空闲超时：已产生的内容 + 错误事件都能完整送达（不能 destroy 客户端 socket）', async () => {
+// Close idle streams with end(). Previously res.destroy() followed res.write(err):
+// writes are async, so destroy drops buffered data and sends an RST. The reverse proxy reports
+// "upstream prematurely closed connection" (502), or the client sees a connection error.
+// The client must read the full delta and timeout error event. destroy breaks that read
+// (ECONNRESET or truncation); end closes it cleanly.
+test('Stream idle timeout delivers all generated content and the error event without destroying the client socket', async () => {
   const s = await setup({
     env: { CC_STREAM_IDLE_MS: '300' },
     onRequest: (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('{"type":"text-start"}\n');
       res.write('{"type":"text-delta","text":"partial-content"}\n');
-      return true;   // 接管后挂住：不再发任何数据 → 触发空闲超时
+      return true;   // Stall without sending more data to trigger the idle timeout
     },
   });
   try {
     const r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, AUTH);
     const text = await r.text();
     assert.equal(r.status, 200);
-    assert.ok(text.includes('partial-content'), '已发出的内容不能因为收尾方式而丢失');
-    assert.ok(text.includes('rate_limit_error'), '超时错误事件必须完整送进流里');
+    assert.ok(text.includes('partial-content'), 'Closing the stream must not discard content already sent');
+    assert.ok(text.includes('rate_limit_error'), 'The stream must deliver the complete timeout error event');
   } finally { await s.close(); }
 });
 
 
-// 反代场景的 keep-alive 时序：Node 的 keepAliveTimeout 必须**大于**反代的
-// upstream keepalive_timeout。否则反代会复用后端已关闭的连接，写请求体时吃 EPIPE，
-// 而 POST 是非幂等、nginx 默认不重试 → 客户端直接 502。
-test('启动时显式设置 keepAliveTimeout 并打出（反代 keepalive_timeout 必须小于它）', async () => {
+// Node's keepAliveTimeout must exceed the reverse proxy's upstream keepalive_timeout.
+// Otherwise the proxy may reuse a closed connection and hit EPIPE while writing the body.
+// POST is not idempotent and nginx won't retry it by default, so the client gets a 502.
+test('Startup explicitly sets and logs keepAliveTimeout, which must exceed proxy keepalive_timeout', async () => {
   const s = await setup();
   try {
     const logs = s.proxy.logs();
     assert.ok(/keepAliveTimeout[":\s]+65000ms/.test(logs),
-      '启动横幅必须打出 keepAliveTimeout，便于和反代配置对齐。实际：\n' +
+      'The startup banner must show keepAliveTimeout for reverse proxy configuration. Actual logs:\n' +
       logs.split('\n').filter(l => l.includes('CC Proxy started')).join('\n'));
-    assert.ok(logs.includes('keepalive_timeout'), '横幅里要提示反代侧的对应设置');
+    assert.ok(logs.includes('keepalive_timeout'), 'The banner must mention the corresponding reverse proxy setting');
   } finally { await s.close(); }
 });
 
-// ── ⑦ provider 空响应：finishReason='error' 不能落进 OpenAI finish_reason ──
-// Command Code 在 provider 返回空响应时会发 finish + finishReason:"error"。
-// 该值不在 OpenAI 枚举里，原样透出会让严格客户端整条流反序列化失败
-// （GrokZen: unknown variant `error`），并且把可重试的 502 变成非重试错误。
+// ── 7. Empty provider response: never send finishReason='error' as OpenAI finish_reason ──
+// Command Code emits a finish event with finishReason:"error" for an empty provider response.
+// This isn't an OpenAI enum value, so strict clients reject the entire stream
+// (GrokZen: unknown variant `error`), turning a retryable 502 into a non-retryable error.
 
-test('chat 流式：finishReason=error + error 事件 → 无非法 finish_reason，上游错误可重试透出', async () => {
+test('Streaming chat: finishReason=error with an error event reports a retryable upstream error, not an invalid finish_reason', async () => {
   const s = await setup({ ndjson: [
     '{"type":"text-start"}',
     '{"type":"text-delta","text":"partial"}',
@@ -336,25 +336,25 @@ test('chat 流式：finishReason=error + error 事件 → 无非法 finish_reaso
     const r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, AUTH);
     const text = await r.text();
     assert.equal(r.status, 200);
-    assert.ok(!text.includes('"finish_reason":"error"'), '非法 finish_reason 不能进入 SSE');
-    assert.ok(!text.includes('"finish_reason":"upstream_error"'), '内部规范化值也不能落进 OpenAI finish_reason');
-    assert.ok(!text.includes('[DONE]'), '错误流不能以 [DONE] 谎报正常结束');
-    assert.ok(text.includes('Provider returned an empty response'), '上游错误消息要透出，便于定位');
+    assert.ok(!text.includes('"finish_reason":"error"'), 'SSE must not contain an invalid finish_reason');
+    assert.ok(!text.includes('"finish_reason":"upstream_error"'), 'OpenAI finish_reason must not expose an internal normalized value');
+    assert.ok(!text.includes('[DONE]'), 'An error stream must not signal normal completion with [DONE]');
+    assert.ok(text.includes('Provider returned an empty response'), 'Expose the upstream error message for troubleshooting');
   } finally { await s.close(); }
 });
 
-test('chat 流式：只有 finish(error) 没有 error 事件 → 仍按可重试 502 上报', async () => {
+test('Streaming chat: finish(error) without an error event still reports a retryable 502', async () => {
   const s = await setup({ ndjson: withFinish('error') });
   try {
     const r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, AUTH);
     const text = await r.text();
-    assert.ok(!text.includes('"finish_reason":"error"'), '非法 finish_reason 不能进入 SSE');
-    assert.ok(text.includes('upstream_error'), '要给出可重试的上游错误');
-    assert.ok(!text.includes('[DONE]'), '错误流不能以 [DONE] 谎报正常结束');
+    assert.ok(!text.includes('"finish_reason":"error"'), 'SSE must not contain an invalid finish_reason');
+    assert.ok(text.includes('upstream_error'), 'Report a retryable upstream error');
+    assert.ok(!text.includes('[DONE]'), 'An error stream must not signal normal completion with [DONE]');
   } finally { await s.close(); }
 });
 
-test('chat 非流式：finishReason=error → 502 可重试（不再是非重试的反序列化错误）', async () => {
+test('Non-streaming chat: finishReason=error returns a retryable 502 instead of a non-retryable deserialization failure', async () => {
   const s = await setup({ ndjson: withFinish('error') });
   try {
     const { status, json } = await openaiNonStream(s);
@@ -364,7 +364,7 @@ test('chat 非流式：finishReason=error → 502 可重试（不再是非重试
   } finally { await s.close(); }
 });
 
-test('messages 非流式：finishReason=error → 502，不谎报 end_turn', async () => {
+test('Non-streaming messages: finishReason=error returns 502 instead of end_turn', async () => {
   const s = await setup({ ndjson: withFinish('error') });
   try {
     const { status, json } = await anthropicNonStream(s);
@@ -373,40 +373,40 @@ test('messages 非流式：finishReason=error → 502，不谎报 end_turn', asy
   } finally { await s.close(); }
 });
 
-// ── ⑧ 不认识的结束原因：一轮结束了，只是原因不在标准词汇表里 ──────────
-// AI SDK 把不认识的 finish_reason 归成 other，而「一个完成信号都没收到」归成
-// error —— 两者不是一回事。实测 other 只出现 1 次（会话 01a0d884，09-25），
-// 当时 chat 路径把它折成可重试 502 并声称 response was truncated：描述不实
-// （上游确实发过 finish），而且白丢一轮已经结束的回答。provider 若对同一输入
-// 稳定返回 other（Google 的 FinishReason.OTHER 就会这样），会重试到上限后整轮失败。
-// /v1/messages（mapAnthropicStopReason 默认 end_turn）与 /v1/responses
-// （status=completed）本来就当正常结束，三条面必须一致。
+// ── 8. Unknown finish reason: the turn still completed ─────────
+// The AI SDK maps unknown finish_reason values to other and a missing completion signal to
+// error. We saw other once (session 01a0d884, 09-25). The chat path returned a retryable 502
+// claiming "response was truncated", even though upstream had sent finish,
+// and discarded a completed answer. If the provider consistently returns other for the same input
+// (as Google's FinishReason.OTHER can), retries exhaust and the entire turn fails.
+// /v1/messages (mapAnthropicStopReason defaults to end_turn) and /v1/responses
+// (status=completed) already treat this as completion. All three endpoints should agree.
 //
-// 例外：什么都不折的前提是「上游连接失败族」仍走可重试 502（下面配了负控），
-// 而且透出的值必须是合法枚举 —— 原样写 other 会让 GrokZen 的严格
-// FinishReason 反序列化失败，那是 error 那个坑的翻版。
+// Upstream connection failures must still return a retryable 502 (see the negative control below).
+// Send only valid enum values: passing through other breaks GrokZen's strict
+// FinishReason deserialization just like passing through error.
 
-test('chat 流式：finishReason=other → finish_reason=stop，不报截断、不丢 [DONE]', async () => {
+test('Streaming chat: finishReason=other maps to finish_reason=stop and emits [DONE] without reporting truncation', async () => {
   const s = await setup({ ndjson: withFinish('other') });
   try {
     const r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, AUTH);
     const text = await r.text();
     assert.equal(r.status, 200);
-    assert.ok(text.includes('"finish_reason":"stop"'), 'other 对外必须表现为正常结束');
-    assert.ok(!text.includes('"finish_reason":"other"'), '非法枚举不能进 SSE');
-    assert.ok(!text.includes('response was truncated'), '上游发过 finish，不能说被截断');
-    assert.ok(!text.includes('upstream_error'), '不能给可重试错误');
-    assert.ok(text.includes('[DONE]'), '正常结束要发 [DONE]');
-    // 折掉不等于抹掉：原始值必须留在日志里，否则这条信息就彻底消失了。
+    assert.ok(text.includes('"finish_reason":"stop"'), 'Clients must see other as normal completion');
+    assert.ok(!text.includes('"finish_reason":"other"'), 'SSE must not contain invalid enum values');
+    assert.ok(!text.includes('response was truncated'), 'Do not report truncation when upstream sent finish');
+    assert.ok(!text.includes('upstream_error'), 'Do not report a retryable error');
+    assert.ok(text.includes('[DONE]'), 'Emit [DONE] on normal completion');
+    // Keep the original reason in the logs even after mapping it.
     for (let i = 0; i < 20 && !s.proxy.logs().includes('Unrecognized upstream finish reason'); i++) {
       await new Promise(r2 => setTimeout(r2, 25));
     }
     assert.ok(s.proxy.logs().includes('Unrecognized upstream finish reason'),
-      '折成 stop 后原始 reason 仍要留痕');
+      'Preserve the original reason in logs after mapping it to stop');
   } finally { await s.close(); }
 });
 
-test('chat 非流式：finishReason=other → 200 + finish_reason=stop（不透出非法值）', async () => {
+test('Non-streaming chat: finishReason=other returns 200 and finish_reason=stop instead of an invalid value', async () => {
   const s = await setup({ ndjson: withFinish('other') });
   try {
     const { status, json } = await openaiNonStream(s);
@@ -415,19 +415,19 @@ test('chat 非流式：finishReason=other → 200 + finish_reason=stop（不透�
   } finally { await s.close(); }
 });
 
-test('messages 流式：finishReason=other → 正常 message_stop，不发 event: error', async () => {
+test('Streaming messages: finishReason=other emits message_stop without event: error', async () => {
   const s = await setup({ ndjson: withFinish('other') });
   try {
     const r = await s.proxy.post('/v1/messages',
       { model: 'm', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] },
       { 'x-api-key': 'user_test' });
     const text = await r.text();
-    assert.ok(text.includes('event: message_stop'), '结束原因不认识也是正常收尾');
-    assert.ok(!text.includes('event: error'), '不能报错');
+    assert.ok(text.includes('event: message_stop'), 'An unknown finish reason still counts as normal completion');
+    assert.ok(!text.includes('event: error'), 'Do not report an error');
   } finally { await s.close(); }
 });
 
-test('responses 非流式：finishReason=other → status=completed', async () => {
+test('Non-streaming responses: finishReason=other maps to status=completed', async () => {
   const s = await setup({ ndjson: withFinish('other') });
   try {
     const { json } = await responsesNonStream(s);
@@ -436,12 +436,12 @@ test('responses 非流式：finishReason=other → status=completed', async () =
   } finally { await s.close(); }
 });
 
-test('负控：network-error 流式仍 502 可重试（折 stop 不能把故障族一起折掉）', async () => {
+test('Negative control: streaming network-error remains a retryable 502 rather than mapping to stop', async () => {
   const s = await setup({ ndjson: withFinish('network-error') });
   try {
     const r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, AUTH);
     const text = await r.text();
-    assert.ok(text.includes('upstream_error'), '连接失败族仍要透出可重试错误');
-    assert.ok(!text.includes('[DONE]'), '错误流不能以 [DONE] 谎报正常结束');
+    assert.ok(text.includes('upstream_error'), 'Connection failures must still report retryable errors');
+    assert.ok(!text.includes('[DONE]'), 'An error stream must not signal normal completion with [DONE]');
   } finally { await s.close(); }
 });

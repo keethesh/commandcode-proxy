@@ -1,8 +1,8 @@
-// /v1/responses：用户槽（input 里的 user 消息）的图必须活着走到上游。
-// convertResponsesToChat 原先只取 responsesTextOf()，user 消息里的 input_image
-// 被静默丢弃 —— 上游照样回 200，客户端侧只表现为"模型没看到图"，因此断言的是
-// **发到 mock 上游的 CC 请求体**，而不是客户端拿到的响应。
-// 工具槽的图由 splitToolOutput/trimToolImages 处理（见 responses-tool-image.test.mjs）。
+// /v1/responses must forward images from user messages in input to upstream.
+// convertResponsesToChat used to call only responsesTextOf(), silently dropping input_image
+// from user messages. Upstream still returned 200 even though the model never saw the image,
+// so assert on the **CC request body sent to the mock upstream**, not the client response.
+// splitToolOutput/trimToolImages handle tool images (see responses-tool-image.test.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup } from './helpers.mjs';
@@ -26,20 +26,20 @@ async function send(s, input) {
   return wire(s);
 }
 
-test('responses：用户槽的图保留成 CC 的 image 块（原实现直接丢弃）', async () => {
+test('responses: user images are preserved as CC image blocks instead of being dropped', async () => {
   const s = await setup();
   try {
-    const msgs = await send(s, [userSlot(txt('这张图里是什么？'), img)]);
+    const msgs = await send(s, [userSlot(txt('What is in this picture?'), img)]);
     const last = msgs.at(-1);
     assert.equal(last.role, 'user');
     assert.deepEqual(last.content, [
-      { type: 'text', text: '这张图里是什么？' },
+      { type: 'text', text: 'What is in this picture?' },
       { type: 'image', image: DATA_URL, mimeType: 'image/png' },
     ]);
   } finally { await s.close(); }
 });
 
-test('responses：只有图没有文字时不塞空 text 部件', async () => {
+test('responses: image-only messages do not get an empty text part', async () => {
   const s = await setup();
   try {
     const msgs = await send(s, [userSlot(img)]);
@@ -47,33 +47,33 @@ test('responses：只有图没有文字时不塞空 text 部件', async () => {
   } finally { await s.close(); }
 });
 
-test('responses：图在多个 user 消息里都保留，顺序不变', async () => {
+test('responses: images in multiple user messages are preserved in order', async () => {
   const s = await setup();
   try {
-    const msgs = await send(s, [userSlot(txt('第一张'), img), userSlot(txt('第二张'), img)]);
+    const msgs = await send(s, [userSlot(txt('First picture'), img), userSlot(txt('Second picture'), img)]);
     assert.deepEqual(msgs.map(m => m.role), ['user', 'user']);
     assert.deepEqual(msgs.map(m => imagesOf(m).length), [1, 1]);
     assert.deepEqual(allImages(msgs).map(c => c.image), [DATA_URL, DATA_URL]);
   } finally { await s.close(); }
 });
 
-test('responses：用户槽与工具槽的图共存（#54 的工具图通路不回归）', async () => {
+test('responses: user and tool images coexist without regressing tool image handling (#54)', async () => {
   const s = await setup();
   try {
     const msgs = await send(s, [
-      userSlot(txt('看这两张'), img),
+      userSlot(txt('Look at these two pictures'), img),
       call('call_1'),
       toolOut('call_1', [txt('Read image file: b.png'), img]),
     ]);
-    assert.equal(allImages(msgs).length, 2, '用户槽与工具槽的图各一张');
-    assert.equal(imagesOf(msgs[0]).length, 1, '用户图留在原消息上');
+    assert.equal(allImages(msgs).length, 2, 'Expected one user image and one tool image');
+    assert.equal(imagesOf(msgs[0]).length, 1, 'The user image stays in its original message');
     const iTool = msgs.findIndex(m => m.role === 'tool');
-    assert.ok(!JSON.stringify(msgs[iTool]).includes('data:image'), '工具结果里不能残留 base64');
-    assert.equal(imagesOf(msgs[iTool + 1]).length, 1, '工具图仍抬到 tool 之后的 user 消息');
+    assert.ok(!JSON.stringify(msgs[iTool]).includes('data:image'), 'The tool result must not retain base64 data');
+    assert.equal(imagesOf(msgs[iTool + 1]).length, 1, 'The tool image still moves to the user message after the tool result');
   } finally { await s.close(); }
 });
 
-test('responses 回归：纯文本输入的字面量与改动前一致', async () => {
+test('responses regression: plain-text input is preserved verbatim', async () => {
   const s = await setup();
   try {
     const msgs = await send(s, 'hi');
@@ -81,7 +81,7 @@ test('responses 回归：纯文本输入的字面量与改动前一致', async (
   } finally { await s.close(); }
 });
 
-test('responses 回归：input_text 数组无图时仍是纯文本 user 消息', async () => {
+test('responses regression: an image-free input_text array remains a plain-text user message', async () => {
   const s = await setup();
   try {
     const msgs = await send(s, [userSlot(txt('a'), txt('b'))]);

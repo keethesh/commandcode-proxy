@@ -1,6 +1,6 @@
 /**
- * Command Code → OpenAI 兼容代理
- * 基于真实 CLI 流量抓包数据构建
+ * Command Code → OpenAI-compatible proxy
+ * Built from packet captures of real CLI traffic
  */
 import http from 'http';
 import https from 'https';
@@ -13,7 +13,7 @@ import { resolve, dirname, join } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath } from 'url';
 
-// ── 配置加载 ──────────────────────────────────────
+// ── Configuration loading ──────────────────────────────────────
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 function loadConfig() {
@@ -27,13 +27,13 @@ function loadConfig() {
     useProviderModels: true,
     modelRefreshIntervalMs: 5 * 60 * 1000,  // 5 minutes
     zdr: false,
-    cliMode: 'agent', // 信封 mode。服务端枚举（真机 400 报出来的）：agent|learning|custom-agent|custom-agent-create|title-gen|tool-desc|compact|vision
-    cliSessionMode: 'interactive', // lifecycle metadata 的 mode —— 注意这是另一个枚举：interactive | non-interactive
+    cliMode: 'agent', // Envelope mode. Server-side enum (from a 400 response to the official CLI): agent|learning|custom-agent|custom-agent-create|title-gen|tool-desc|compact|vision
+    cliSessionMode: 'interactive', // Mode in lifecycle metadata. Note that this is a separate enum: interactive | non-interactive
     fingerprintSalt: '',
-    deviceProjectDir: '', // 伪造的项目目录（留空则用内置的 C:\Users\dev\projects\app） // 改这个值 = 让所有账号换一台设备（见设备指纹注释）
-    emptySystemPlaceholder: true, // 无 system prompt 时发空格占位，阻止 CC 上游注入 ~7.5K token 默认提示词（issue #17）
-    upstreamProxy: '',            // 上游 HTTP 代理，如 http://127.0.0.1:7890（issue #18）
-    fallbackApiKeys: [],          // 备用 CC key（user_…）：调用方 key 被上游 401/402/403 拒绝时按序换用
+    deviceProjectDir: '', // Spoofed project directory (leave blank to use the built-in C:\Users\dev\projects\app) // Changing this value switches every account to a different device (see device fingerprint comments)
+    emptySystemPlaceholder: true, // If there is no system prompt, send a space as a placeholder to prevent upstream CC from injecting its ~7.5K-token default prompt (issue #17)
+    upstreamProxy: '',            // Upstream HTTP proxy, e.g. http://127.0.0.1:7890 (issue #18)
+    fallbackApiKeys: [],          // Fallback CC keys (user_…): try them in order if the upstream rejects the caller's key with a 401/402/403
   };
 
   const configPath = resolve(__dirname, 'config.json');
@@ -46,7 +46,7 @@ function loadConfig() {
     }
   }
 
-  // 环境变量覆写
+  // Environment variable overrides
   if (process.env.PORT) defaults.port = parseInt(process.env.PORT);
   if (process.env.HOST) defaults.host = process.env.HOST;
   if (process.env.CC_API_BASE) defaults.apiBase = process.env.CC_API_BASE;
@@ -69,14 +69,14 @@ function loadConfig() {
 
 const CFG = loadConfig();
 
-// ── 设备指纹（形态与哈希逐字对齐官方 CLI；1.53.1 对齐，1.54.0 复核未变） ──
-// CPU 型号与核数对应表（仅 Windows x64）。
-// ⚠️ 上网的 components.cpuCount 必须是 **threads** 而不是 cores ——
-// CLI 的 gatherRawSignals 取的是 `os.cpus().length`，即**逻辑处理器数**。
-// 这一对是明文上传的（components 里只有 machineId/mac/osUser/hostname/gitEmail 走哈希），
-// 所以 cpuModel 与 cpuCount 可以被服务端交叉核对：填物理核数等于宣称「这台机器关了超线程」，
-// 而原表 15 项全是物理核数 —— 100% 的指纹都落在这个罕见表述上，是群体分布层面的特征。
-// （实现参考 @jinyu2022 的 PR #35，数字逐项复核过。）
+// ── Device fingerprint (format and hashing match the official CLI exactly; matched against 1.53.1 and verified unchanged in 1.54.0) ──
+// CPU model-to-core-count lookup table (Windows x64 only).
+// ⚠️ The transmitted components.cpuCount must count **threads**, not cores:
+// The CLI's gatherRawSignals uses `os.cpus().length`, the **logical processor count**.
+// Both fields are sent in plaintext (only machineId/mac/osUser/hostname/gitEmail are hashed in components),
+// so the server can cross-check cpuModel against cpuCount. Reporting physical cores implies "Hyper-Threading is disabled on this machine,"
+// and all 15 entries in the original table used physical core counts. Having 100% of fingerprints report this rare configuration is a population-level signal.
+// (Implementation based on @jinyu2022's PR #35; every count was verified individually.)
 const FINGERPRINT_CPUS = [
   { model: '12th Gen Intel(R) Core(TM) i7-12650H', cores: 10, threads: 16 },   // 6P+4E
   { model: '12th Gen Intel(R) Core(TM) i5-12400F', cores: 6,  threads: 12 },
@@ -84,8 +84,8 @@ const FINGERPRINT_CPUS = [
   { model: '13th Gen Intel(R) Core(TM) i7-13700K', cores: 16, threads: 24 },   // 8P+8E
   { model: '13th Gen Intel(R) Core(TM) i5-13600K', cores: 14, threads: 20 },   // 6P+8E
   { model: '13th Gen Intel(R) Core(TM) i9-13900K', cores: 24, threads: 32 },   // 8P+16E
-  { model: 'Intel(R) Core(TM) Ultra 7 155H',       cores: 16, threads: 22 },   // 6P+8E+2LPE（Meteor Lake 有超线程）
-  { model: 'Intel(R) Core(TM) Ultra 9 285H',       cores: 16, threads: 16 },   // 6P+8E+2LPE（Arrow Lake 取消超线程）
+  { model: 'Intel(R) Core(TM) Ultra 7 155H',       cores: 16, threads: 22 },   // 6P+8E+2LPE (Meteor Lake has Hyper-Threading)
+  { model: 'Intel(R) Core(TM) Ultra 9 285H',       cores: 16, threads: 16 },   // 6P+8E+2LPE (Arrow Lake drops Hyper-Threading)
   { model: 'Intel(R) Core(TM) i9-14900K',          cores: 24, threads: 32 },   // 8P+16E
   { model: 'Intel(R) Core(TM) i7-14700K',          cores: 20, threads: 28 },   // 8P+12E
   { model: 'AMD Ryzen 7 7800X3D',                  cores: 8,  threads: 16 },
@@ -101,44 +101,44 @@ const FINGERPRINT_TZS = [
   'Asia/Shanghai', 'Asia/Tokyo', 'Asia/Singapore', 'Asia/Seoul', 'Asia/Hong_Kong',
   'Australia/Sydney', 'Pacific/Auckland',
 ];
-const FINGERPRINT_MAC_COUNT_RANGE = [2, 3, 4, 5]; // 随机 2~5 个 MAC
+const FINGERPRINT_MAC_COUNT_RANGE = [2, 3, 4, 5]; // 2–5 random MAC addresses
 
-// ── 为什么指纹必须由 apiKey 确定性派生（而不是随机） ──────────────
-// 指纹代表「这个账号对应的那台设备」。原实现每进程随机生成一台新机器，
-// 会在三个场景下毫无理由地漂移：① 进程重启 ② 多实例各算各的
-// ③ session 过期清理连带 keyStateStore.delete。设备身份无故更换本身就是信号。
+// ── Why the fingerprint must be derived deterministically from apiKey (rather than generated at random) ──────────────
+// The fingerprint identifies "the device associated with this account." The original implementation generated a new random device per process,
+// so the identity could drift for no reason in three cases: (1) a process restart, (2) separate instances computing their own fingerprints,
+// and (3) session-expiry cleanup also calling keyStateStore.delete. An unexplained device identity change is itself a signal.
 //
-// 也不能退化成「按 key 取哈希桶选设备」：桶方案的熵上限就是桶数，key 数一旦
-// 超过桶数必然出现多个 key 共用指纹，而上游 device_fingerprints 表对
-// (userId, thumbmark) 建了唯一索引 —— 共用指纹等于「多账号同机」的直接证据。
-// 派生方案每个 key 都是独立设备，碰撞概率 2^-256。
+// Don't fall back to hashing keys into device buckets either: the bucket count caps the number of distinct fingerprints. Once the number of keys
+// exceeds the number of buckets, multiple keys inevitably share a fingerprint, and the upstream device_fingerprints table has
+// a unique index on (userId, thumbmark). A shared fingerprint is direct evidence of "multiple accounts on one device."
+// With deterministic derivation, each key gets its own device, with a collision probability of 2^-256.
 //
-// 原始信号值（MachineGuid / MAC / 主机名 / git 邮箱）只存在于本进程内存，
-// 出网的永远只有它们的哈希。
-// CLI 的根盐（buildMachineFingerprint 常量 sb）
+// Raw signal values (MachineGuid / MAC / hostname / Git email) exist only in this process's memory;
+// only their hashes are ever sent over the network.
+// CLI root salt (the sb constant in buildMachineFingerprint)
 const FP_SALT = 'command-code:device-fingerprint:v1';
-// 设备档案：指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用同一份，
-// 避免出现「指纹说 win32、环境说 linux」这类自相矛盾，也避免把宿主机真实信息（平台、Node 版本、cwd）交给上游。
+// Device profile: the fingerprint, config.environment, config.workingDir, x-project-slug, and lifecycle.os all use the same profile,
+// avoiding contradictions like "fingerprint says win32, environment says linux" and keeping the host's real details (platform, Node version, cwd) from the upstream.
 const DEVICE_PROFILE = {
   platform: 'win32',
   arch: 'x64',
   osRelease: '10.0.22631',
   isContainer: false,
-  // 伪造的项目目录：与 x-project-slug 同源（真机里 slug = slugify(workingDir)）
+  // Spoofed project directory: shares its source with x-project-slug (on a real device, slug = slugify(workingDir))
   projectDir: CFG.deviceProjectDir || 'C:\\Users\\dev\\projects\\app',
 };
 const FP_OS_USERS = ['dev', 'user', 'admin', 'coder', 'engineer', 'work'];
 const FP_MAIL_DOMAINS = ['gmail.com', 'outlook.com', 'qq.com', '163.com'];
 
-// 伪造信号的派生源。加 CC_FINGERPRINT_SALT 可成批换身份 —— 真实账号的 key 动不了，这是逃生口。
-// 注意：哈希阶段用的是 CLI 的固定盐（FP_SALT），salt 只影响「伪造出哪台机器」。
+// Seed for deriving spoofed signals. Adding CC_FINGERPRINT_SALT lets you rotate identities in bulk. Real account keys can't be changed, so this is the fallback.
+// Note: Hashing uses the CLI's fixed salt (FP_SALT); salt only determines which device is spoofed.
 function fpDigest(apiKey, field) {
   return crypto.createHash('sha256')
     .update(`${CFG.fingerprintSalt || ''}\0${apiKey}\0${field}`)
     .digest();
 }
-// 从候选池确定性地挑一项：打分取最大。以后往池里加候选只影响「新候选恰好胜出」的那部分 key，
-// 不会像取模那样因为池长度变化让所有 key 一起换设备。
+// Pick a candidate deterministically by taking the highest score. Adding a candidate later affects only the keys for which the new candidate wins;
+// unlike modulo selection, changing the pool size doesn't switch every key to a different device.
 function fpPickIndex(apiKey, field, items, labelOf) {
   let bestIdx = 0;
   let bestScore = null;
@@ -148,17 +148,17 @@ function fpPickIndex(apiKey, field, items, labelOf) {
   }
   return bestIdx;
 }
-// CLI 的 hashSignal：sha256(FP_SALT + "\0" + value.toLowerCase())，空值返回 undefined（JSON 里被丢掉）
+// CLI hashSignal: sha256(FP_SALT + "\0" + value.toLowerCase()); empty values return undefined (omitted from JSON).
 function fingerprintHash(value) {
   const v = String(value ?? '').trim();
   if (!v) return undefined;
   return crypto.createHash('sha256').update(`${FP_SALT}\0${v.toLowerCase()}`).digest('hex');
 }
 
-// 与 CLI 的唯一区别是「信号值」：CLI 读真实机器（注册表 / ioreg / machine-id、网卡 MAC、
-// os.userInfo、git config），这里按 apiKey 确定性地伪造一组逼真值。
-// 为什么必须由 apiKey 派生而不是随机：指纹代表「这个账号对应的那台设备」，重启、内存回收、
-// 多实例、月额度用尽停用数周后恢复，上游都应看到同一台设备；换指纹本身就是可疑信号。
+// The only difference from the CLI is the signal values: the CLI reads them from the real machine (registry / ioreg / machine-id, NIC MAC addresses,
+// os.userInfo, git config), while this proxy generates realistic fake values deterministically from the apiKey.
+// Why derive them from the apiKey instead of generating them randomly? The fingerprint identifies the device associated with the account. Across restarts, memory reclamation,
+// multiple instances, and even weeks of inactivity after the monthly quota runs out, the upstream should see the same device. A fingerprint change is itself a suspicious signal.
 function generateFingerprint(apiKey) {
   const cpuEntry = FINGERPRINT_CPUS[fpPickIndex(apiKey, 'cpu', FINGERPRINT_CPUS, i => `${FINGERPRINT_CPUS[i].model}|${FINGERPRINT_CPUS[i].cores}`)];
   const memGiB = FINGERPRINT_MEMS[fpPickIndex(apiKey, 'mem', FINGERPRINT_MEMS, i => String(FINGERPRINT_MEMS[i]))];
@@ -167,7 +167,7 @@ function generateFingerprint(apiKey) {
   const osUser = FP_OS_USERS[fpPickIndex(apiKey, 'osUser', FP_OS_USERS, i => FP_OS_USERS[i])];
   const mailDomain = FP_MAIL_DOMAINS[fpPickIndex(apiKey, 'mailDomain', FP_MAIL_DOMAINS, i => FP_MAIL_DOMAINS[i])];
   const hex = (field, bytes) => fpDigest(apiKey, field).subarray(0, bytes).toString('hex');
-  // Windows MachineGuid 形状：8-4-4-4-12
+  // Windows MachineGuid format: 8-4-4-4-12
   const mid = hex('machineId', 16);
   const machineId = `${mid.slice(0, 8)}-${mid.slice(8, 12)}-${mid.slice(12, 16)}-${mid.slice(16, 20)}-${mid.slice(20, 32)}`;
   const macs = [];
@@ -175,7 +175,7 @@ function generateFingerprint(apiKey) {
     const b = fpDigest(apiKey, `mac${i}`).subarray(0, 6);
     macs.push([...b].map(x => x.toString(16).padStart(2, '0')).join(':'));
   }
-  macs.sort(); // CLI 对 MAC 去重后排序
+  macs.sort(); // The CLI deduplicates MAC addresses, then sorts them.
   const hostname = `DESKTOP-${hex('hostname', 4).toUpperCase()}`;
   const gitEmail = `${osUser}.${hex('gitEmail', 3)}@${mailDomain}`;
 
@@ -185,8 +185,8 @@ function generateFingerprint(apiKey) {
   const hostnameHash = fingerprintHash(hostname);
   const gitEmailHash = fingerprintHash(gitEmail);
 
-  // CLI 的 thumbmark：主盐 + "\0machine\0" + join([machineId, macs.join(",")])
-  // （machineId 非空时不再拼 hostname/cpuModel）
+  // CLI thumbmark: primary salt + "\0machine\0" + join([machineId, macs.join(",")])
+  // (When machineId is nonempty, hostname/cpuModel are omitted.)
   const thumbSeed = [machineId.trim(), macs.join(','), machineId.trim() ? '' : hostname, machineId.trim() ? '' : cpuEntry.model].filter(Boolean);
   const thumbmark = crypto.createHash('sha256').update(`${FP_SALT}\0machine\0${thumbSeed.join('|') || 'unknown'}`).digest('hex');
 
@@ -202,7 +202,7 @@ function generateFingerprint(apiKey) {
       arch: DEVICE_PROFILE.arch,
       osRelease: DEVICE_PROFILE.osRelease,
       cpuModel: cpuEntry.model,
-      cpuCount: cpuEntry.threads,   // 逻辑处理器数，对齐 CLI 的 os.cpus().length
+      cpuCount: cpuEntry.threads,   // Logical processor count, matching the CLI's os.cpus().length
       memGiB,
       isContainer: DEVICE_PROFILE.isContainer,
       timezone: tz,
@@ -212,17 +212,17 @@ function generateFingerprint(apiKey) {
   };
 }
 
-// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.96.2 源码）。
-// 真机发的永远是「形状 + 版本号」自洽的组合；如果版本号跟着 npm 走而形状没变，
-// 就变成「自称最新版、却说旧方言」—— 这比版本号过期更容易被行为分析挑出来。
-// 因此这里报的是协议版本，npm 上更新了只告警、不自动改。
+// The wire protocol version this proxy **actually implements** (matching the command-code@1.96.2 source).
+// A real device always sends a wire format and version number that agree. If the version number tracks npm but the format stays the same,
+// it's like "claiming to be the latest version but speaking an old dialect"—easier for behavioral analysis to flag than an outdated version number.
+// So report the protocol version here. npm updates trigger a warning, not an automatic version change.
 const CC_PROTOCOL_VERSION = '1.96.2';
 let CC_VERSION = CC_PROTOCOL_VERSION;
-const CC_VERSION_REFRESH_MS = 24 * 60 * 60 * 1000; // 24h — 检查一次是否发生漂移
+const CC_VERSION_REFRESH_MS = 24 * 60 * 60 * 1000; // 24h — check for drift once a day
 
-// ── 协议漂移检测（只告警，不改版本号） ─────────────
-// 上游 CLI 更新可能带来协议变化。这里只负责提醒「该重新读包对齐了」，
-// 绝不会把 x-command-code-version 改成一个我们并未实现的版本。
+// ── Protocol drift detection (warn only; do not change the version number) ─────────────
+// An upstream CLI update may change the protocol. This check only reminds us to "review the package again and bring the implementation in sync."
+// It never sets x-command-code-version to a version we haven't implemented.
 async function checkProtocolDrift() {
   try {
     const url = 'https://registry.npmjs.org/command-code/latest';
@@ -241,58 +241,58 @@ async function checkProtocolDrift() {
     log('warn', 'CC version check failed', { error: e.message });
   }
 }
-checkProtocolDrift(); // 启动时立即检查
+checkProtocolDrift(); // Check immediately on startup.
 setInterval(checkProtocolDrift, CC_VERSION_REFRESH_MS);
 
-// 请求体大小上限：默认 100MB，可用环境变量 CC_MAX_BODY_MB 覆盖（正整数，单位 MB）。
-// 默认值保持 100MB（573e260 为修 issue #7 设定）——不要下调，理由是有实际证据的：
-//   #7 的真实触发场景是多模态长会话，21 张 Base64 图片累积到约 10.11 MiB 的合法请求，
-//   下调到 4~8MB 会把这类请求整体挡在门外。#7 的「Connection error」症状由
-//   「超限返回 413 + 排空连接」这条路径解决，与阈值取值无关；但阈值决定了功能边界，
-//   所以默认值必须容纳真实的多模态上下文。
-// ⚠️ 内存特性（issue #20 实测）：请求体在转发到上游前会同时存在多份副本 ——
-//    chunks[] / Buffer.concat / utf8 字符串 / JSON.parse 对象树 / buildCcRequest 重建对象树 / JSON.stringify 序列化体。
-//    实测峰值 ≈ body 大小 × 5.1~7.4（7MB→+52MB，20MB→+116MB；而 413 拒绝路径只要 ×1.05）。
-//    故 100MB 上限意味着「单个请求」最坏可吃 ~550MB，且该上限是每请求的、不是全局的。
-//    正因为阈值必须留足，#20 的第二半必须补齐：并发侧要有约束。
-//    进程内可用 CC_MAX_INFLIGHT，边缘侧用反向代理 limit_conn
-//    （见 README「内存与部署」）。
+// Request body size limit: defaults to 100MB; override with CC_MAX_BODY_MB (a positive integer in MB).
+// Keep the 100MB default (set in 573e260 to fix issue #7). Real requests show why it should not be lowered:
+//   Issue #7 was triggered by a long multimodal session: 21 Base64 images added up to a valid request of about 10.11 MiB.
+//   Lowering the limit to 4–8MB would block such requests entirely. The "Connection error" in #7 was fixed by
+//   returning 413 and draining the connection when the limit is exceeded, regardless of where the limit is set. But the limit determines which requests are supported,
+//   so the default must accommodate real multimodal contexts.
+// ⚠️ Memory behavior (measured in issue #20): several copies of the request body coexist before the request is forwarded upstream:
+//    chunks[] / Buffer.concat / UTF-8 string / JSON.parse object tree / object tree rebuilt by buildCcRequest / JSON.stringify output.
+//    Measured peak memory increase ≈ body size × 5.1–7.4 (7MB → +52MB, 20MB → +116MB; the 413 rejection path takes only ×1.05).
+//    A 100MB limit therefore means a single request can use ~550MB in the worst case. This is a per-request limit, not a global one.
+//    Since the size limit needs that headroom, the second part of #20 is essential: concurrency must also be limited.
+//    Use CC_MAX_INFLIGHT in the process or the reverse proxy's limit_conn at the edge
+//    (see "Memory and Deployment" in the README).
 const MAX_BODY_SIZE = (() => {
   const mb = Number.parseInt(process.env.CC_MAX_BODY_MB ?? '', 10);
   return Number.isFinite(mb) && mb > 0 ? mb * 1024 * 1024 : 100 * 1024 * 1024;
 })();
-// 上游读空闲超时（issue #19）：只计「reader.read() 的等待」，每收到一个 chunk 重置，
-// 不是整个请求的总时长。默认值保持不变（30s / 90s），可用环境变量覆盖 ——
-// 官方 CLI 对上游没有任何 idle timeout（反编译 command-code@1.50.0 已验证，
-// createApiClient 调用点均未传 timeout），合法的长思考停顿可达数百秒，
-// 遇到推理模型被 30s 误杀 / 触发 429 重试放大时，调大这两个值即可。
+// Upstream read idle timeout (issue #19): measures only the wait in reader.read() and resets on each chunk,
+// not the total request duration. Defaults stay at 30s / 90s and can be overridden via environment variables.
+// The official CLI sets no upstream idle timeout (confirmed by decompiling command-code@1.50.0:
+// no createApiClient call passes a timeout). Legitimate reasoning pauses can last hundreds of seconds.
+// Increase these two values if the 30s timeout cuts reasoning models off prematurely or retries triggered by 429s amplify traffic.
 const STREAM_IDLE_TIMEOUT_MS = (() => {
   const ms = Number.parseInt(process.env.CC_STREAM_IDLE_MS ?? '', 10);
-  return Number.isFinite(ms) && ms > 0 ? ms : 30000;   // 默认 30s — 流式无新数据中断
+  return Number.isFinite(ms) && ms > 0 ? ms : 30000;   // Default: 30s — abort a stream if no new data arrives.
 })();
 const NONSTREAM_IDLE_TIMEOUT_MS = (() => {
   const ms = Number.parseInt(process.env.CC_NONSTREAM_IDLE_MS ?? '', 10);
-  return Number.isFinite(ms) && ms > 0 ? ms : 90000;   // 默认 90s — 非流式超时更宽容
+  return Number.isFinite(ms) && ms > 0 ? ms : 90000;   // Default: 90s — a more generous timeout for non-streaming responses.
 })();
 
-// ── 上游闪断透明重试（未吐字前 bounded retry）─────────
-// CC 上游在高峰期会中途掐断流，undici 抛 `TypeError: terminated`
-// （cause 多为 SocketError: other side closed）。若此刻尚未向下游写出任何字节，
-// 这个请求对下游而言从未开始过 —— 代理内部重试即可消化抖动，下游（CPA / 客户端）
-// 不必看到 502 再自行退避。
-// 只在「未吐字」时重试：一旦写过头或输出过事件，语义就已提交，重试会造成重复文本。
-// 默认 2 = 最多重试 2 次（共 3 次尝试）；CC_UPSTREAM_RETRY_MAX=0 可整体关闭。
+// ── Transparent retries on brief upstream disconnects (bounded retries before any output)─────────
+// At peak times, the CC upstream may cut a stream mid-response, causing undici to throw `TypeError: terminated`
+// (usually caused by SocketError: other side closed). If no bytes have been written downstream yet,
+// the request hasn't started from the downstream's perspective. The proxy can absorb the transient failure by retrying internally, so the downstream (CPA / client)
+// doesn't have to see a 502 and back off on its own.
+// Retry only before any output: once headers or events have been sent, the response is committed and a retry could duplicate text.
+// Default: 2 = up to 2 retries (3 attempts total). Set CC_UPSTREAM_RETRY_MAX=0 to disable retries entirely.
 const UPSTREAM_RETRY_MAX = (() => {
   const n = Number.parseInt(process.env.CC_UPSTREAM_RETRY_MAX ?? '', 10);
   return Number.isFinite(n) && n >= 0 ? n : 2;
 })();
 const UPSTREAM_RETRY_BASE_MS = (() => {
   const ms = Number.parseInt(process.env.CC_UPSTREAM_RETRY_BASE_MS ?? '', 10);
-  return Number.isFinite(ms) && ms > 0 ? ms : 400;   // 退避 = base × 尝试序号
+  return Number.isFinite(ms) && ms > 0 ? ms : 400;   // Backoff = base × attempt number
 })();
 
-// 区分「传输层闪断」（可安全重试）与「语义错误」（不可重试）。
-// STREAM_IDLE_TIMEOUT 是刻意发给下游的「请减少上下文」信号，绝不重试。
+// Distinguish transient transport failures (safe to retry) from semantic errors (not retryable).
+// STREAM_IDLE_TIMEOUT deliberately tells downstream to "reduce context"; never retry it.
 function isRetryableUpstreamError(e) {
   if (!e) return false;
   const blob = [e.message, e.code, e.cause?.message, e.cause?.code].filter(Boolean).join(' | ');
@@ -300,40 +300,40 @@ function isRetryableUpstreamError(e) {
   return /terminated|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|socket hang up|other side closed|fetch failed/i.test(blob);
 }
 
-// 仅用于日志：rewinds = 实际重试次数，recovered = 重试后成功交付的次数
+// Logging only: rewinds = actual retry count; recovered = successful deliveries after a retry
 const upstreamRetryStats = { rewinds: 0, recovered: 0 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// 客户端「僵死」保护：既不读也不断开时，该请求会连带上游连接一直挂着（背压修复后的残留）。
-// 实测残留在途成本约 5MB/连接 —— 有界、不泄漏、断开即回收，但连接数本身无上限。
-// 默认 0 = 禁用，保持既有行为不变：僵死客户端与「卡在工具执行的合法客户端」在协议层无法
-// 区分，而官方 CLI 对上游没有任何 idle timeout（issue #19），贸然加超时会误杀健康请求。
-// 在途请求上限（可选，默认关闭）。项目定位是纯反代层，并发控制属于下游（nginx
-// limit_conn，per-IP / per-key）；本项仅为「不挂反代裸跑」的场景提供一个可选的
-// 进程内全局兜底，不替代下游方案，也不感知客户端身份。
-// 内存 = 在途数 × (0.13MB + 5.5 × body_MB)：body 上限只管住单请求量级，乘数由本项封顶。
-// 超限返回 503 + Retry-After（SDK 会自行退避重试），而不是放任进程被 OOM 杀掉。
-// 默认 0 = 关闭，不限制并发（既有的反代层定位不变，行为零变化）；需要时按需开启：
+// Protection against stalled clients: if a client neither reads nor disconnects, the request and its upstream connection stay open indefinitely (a remaining issue after the backpressure fix).
+// Measured in-flight cost is about 5 MB per connection: bounded, leak-free, and reclaimed on disconnect, but the connection count itself is unlimited.
+// Default 0 = disabled, preserving existing behavior: the protocol cannot distinguish a stalled client
+// from a legitimate client stuck executing a tool, and the official CLI has no upstream idle timeout (issue #19). Adding a timeout could kill healthy requests.
+// Optional in-flight request limit, off by default. This project is strictly a reverse proxy; concurrency control belongs downstream (nginx
+// limit_conn, per-IP / per-key). This option provides a global, in-process fallback for deployments
+// with no separate reverse proxy. It does not replace downstream controls or track client identity.
+// Memory = in-flight count × (0.13MB + 5.5 × body_MB): the body limit caps per-request size; this setting caps the multiplier.
+// When the limit is exceeded, return 503 + Retry-After (the SDK backs off and retries automatically) instead of letting the process get OOM-killed.
+// Default 0 = disabled, with no concurrency limit (the reverse-proxy role and existing behavior are unchanged). Enable as needed:
 //   CC_MAX_INFLIGHT=32 npm start
-// 注意：body 上限只管住单请求量级，乘数由本项封顶。默认 body 上限 100MB 时，
-// N × 最坏 550MB —— 要硬性内存上界需同时下调 CC_MAX_BODY_MB。
+// Note: the body limit caps per-request size; this setting caps the multiplier. With the default 100 MB body limit,
+// worst-case memory is N × 550 MB. For a hard memory cap, also lower CC_MAX_BODY_MB.
 const MAX_INFLIGHT = (() => {
   const n = Number.parseInt(process.env.CC_MAX_INFLIGHT ?? '', 10);
-  return Number.isFinite(n) && n > 0 ? n : 0;            // 默认 0 = 不限
+  return Number.isFinite(n) && n > 0 ? n : 0;            // Default 0 = unlimited
 })();
 
-let inflightCount = 0;   // 当前在途请求数（不含 /health）
+let inflightCount = 0;   // Current in-flight request count (excluding /health)
 
 const CLIENT_DRAIN_TIMEOUT_MS = (() => {
   const ms = Number.parseInt(process.env.CC_CLIENT_DRAIN_TIMEOUT_MS ?? '', 10);
   return Number.isFinite(ms) && ms > 0 ? ms : 0;
 })();
 
-// 连续超时计数：连续 3 次超时才提醒压缩上下文，任意成功请求后重置
+// Consecutive timeout counter: suggest compacting context only after 3 consecutive timeouts; reset after any successful request
 let consecutiveTimeouts = 0;
 const TIMEOUT_REDUCE_CONTEXT_THRESHOLD = 3;
 
-// ── 日志 ─────────────────────────────────────────────
+// ── Logging ─────────────────────────────────────────────
 function log(level, msg, data) {
   const line = `[${new Date().toISOString()}] [${level}] ${msg}${data ? ' ' + JSON.stringify(data) : ''}`;
   console.log(line);
@@ -342,9 +342,9 @@ function log(level, msg, data) {
   }
 }
 
-// 把上游错误体摘要成单行，便于日志排查。
-// 之前 CC API error 只记 status，不记 body —— 遇到 400 只能靠猜（问题来源见 hk_sji 排查）。
-// 截断到 500 字符，避免异常大的 body 刷爆日志；同时压掉换行，保证一条日志一行。
+// Summarize the upstream error body on one line for easier log troubleshooting.
+// CC API error logs used to record only the status, not the body, leaving HTTP 400 errors to guesswork (see the hk_sji investigation).
+// Truncate to 500 characters to keep unusually large bodies from flooding the logs; remove line breaks so each entry stays on one line.
 function summarizeUpstreamError(text, limit = 500) {
   if (!text) return '';
   const flat = String(text).replace(/\s+/g, ' ').trim();
@@ -352,14 +352,14 @@ function summarizeUpstreamError(text, limit = 500) {
 }
 
 /**
- * 按请求内容派生 UUID：apiKey + model + system + 首个非 user 消息之前的连续 user 文本。
- * @param {string} apiKey 上游账号 key
- * @param {CcRequestBody} ccBody buildCcRequest 的返回值
- * @returns {string} UUID 字符串
+ * Derive a UUID from the request: apiKey + model + system + consecutive user text before the first non-user message.
+ * @param {string} apiKey Upstream account key
+ * @param {CcRequestBody} ccBody Return value of buildCcRequest
+ * @returns {string} UUID string
  */
 function deriveSessionId(apiKey, ccBody) {
   const params = (ccBody && ccBody.params) || {};
-  // 逐块喂入，'\0'分隔
+  // Feed in one chunk at a time, separated by '\0'
   const h = crypto.createHash('sha1');
   h.update(apiKey || '').update('\0');
   h.update(params.model || '').update('\0');
@@ -369,7 +369,7 @@ function deriveSessionId(apiKey, ccBody) {
     }
   }
   for (const msg of params.messages || []) {
-    if (msg.role !== 'user') break; // assistant / tool 起始后的输入不参与派生
+    if (msg.role !== 'user') break; // Exclude input from the first assistant / tool message onward
     if (!Array.isArray(msg.content)) continue;
     for (const p of msg.content) {
       if (p.type === 'text' && typeof p.text === 'string') h.update(p.text).update('\0');
@@ -383,7 +383,7 @@ function deriveSessionId(apiKey, ccBody) {
 }
 
 function getSessionId(incomingHeaders, apiKey, promptCacheKey, ccBody) {
-  // 优先从客户端传来的 session 类 header 获取
+  // Prefer a session-related header sent by the client
   const candidates = [
     incomingHeaders['x-session-id'],
     incomingHeaders['x-claude-code-session-id'],
@@ -393,23 +393,23 @@ function getSessionId(incomingHeaders, apiKey, promptCacheKey, ccBody) {
   for (const id of candidates) {
     if (id && typeof id === 'string' && id.length >= 8) return id;
   }
-  // 客户端未提供会话标识时按请求内容派生
+  // Derive the session ID from the request content if the client does not provide one
   return deriveSessionId(apiKey, ccBody);
 }
 
-// CC 线上信封的 threadId 只接受合法 UUID —— 对应 CLI 的 toWireThreadId：
-// uuid.safeParse 失败即返回 undefined，该键随之被 JSON.stringify 丢弃。
-// 非 UUID 的 session 值一律不发，避免上游看到真 CLI 永远不会产生的 threadId。
+// The CC wire envelope's threadId accepts only valid UUIDs, matching the CLI's toWireThreadId:
+// If uuid.safeParse fails, return undefined so JSON.stringify omits the key.
+// Never send non-UUID session values, so upstream never sees a threadId the real CLI would not produce.
 function isWireUuid(v) {
   return typeof v === 'string'
     && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 }
 
-// ── 每 Key 独立状态（fingerprint + 初始化节流） ──
-// 指纹现在是确定性派生的，所以这个 Map 只是缓存：淘汰它不会改变该 key 的设备身份，
-// 只是下次多算一次 HMAC。淘汰按「空闲」而非「session 过期」判定，
-// 这样活跃 key 的 nextInitAt 不会被重置（否则会重复发送指纹/lifecycle 预请求）。
-const KEY_STATE_IDLE_MS = 24 * 60 * 60 * 1000; // 24h 未活动即淘汰
+// ── Per-key state (fingerprint + initialization throttling) ──
+// Fingerprints are now derived deterministically, so this Map is only a cache. Eviction does not change the key's device identity;
+// it just means recomputing the HMAC next time. Evict based on inactivity, not session expiry,
+// so active keys retain their nextInitAt (otherwise fingerprint/lifecycle pre-requests would be sent again).
+const KEY_STATE_IDLE_MS = 24 * 60 * 60 * 1000; // Evict after 24 hours of inactivity
 const keyStateStore = new Map(); // apiKey → { fingerprint, nextInitAt, lastSeen }
 
 function getOrCreateKeyState(apiKey) {
@@ -430,7 +430,7 @@ function getOrCreateKeyState(apiKey) {
   return state;
 }
 
-// 空闲淘汰：纯内存卫生，不影响设备身份（见上）
+// Idle eviction only frees memory; it does not affect device identity (see above)
 setInterval(() => {
   const now = Date.now();
   let evicted = 0;
@@ -438,11 +438,11 @@ setInterval(() => {
     if (now - state.lastSeen > KEY_STATE_IDLE_MS) { keyStateStore.delete(key); evicted++; }
   }
   if (evicted > 0) log('info', 'Key state evicted (idle)', { evicted, remaining: keyStateStore.size });
-}, 60 * 60 * 1000); // 每小时
+}, 60 * 60 * 1000); // Hourly
 
-// ── 初始化预请求（fingerprint + lifecycle，首次 + 每 8h+2h 抖动） ────
+// ── Initialize pre-requests (fingerprint + lifecycle, on first run and every 8h + up to 2h of jitter). ────
 const INIT_REFRESH_MS = 8 * 60 * 60 * 1000;    // 8h
-const INIT_JITTER_MS  = 2 * 60 * 60 * 1000;    // 2h 抖动
+const INIT_JITTER_MS  = 2 * 60 * 60 * 1000;    // 2h of jitter
 
 async function ensureInitialized(apiKey, signal) {
   const state = getOrCreateKeyState(apiKey);
@@ -450,13 +450,13 @@ async function ensureInitialized(apiKey, signal) {
   if (now < state.nextInitAt) return;
 
   try {
-    // 并行发两个预请求
+    // Send both pre-requests in parallel.
     const headers = {
       'Content-Type': 'application/json',
-      // 官方 CLI 的指纹预请求与生成请求共用同一个 header 常量表（lb = vy = "cli"），
-      // 因此预请求同样是 User-Agent: cli。此前只有 forwardToCC 设了它，
-      // 预请求走 Node 默认的 "node" —— 同一账号的指纹注册与生成请求来自两种 UA，
-      // 是可直接观测的破绽。
+      // The official CLI's fingerprint pre-request and generation request share the same header constants (lb = vy = "cli"),
+      // so the pre-request also uses User-Agent: cli. Previously, only forwardToCC set it;
+      // the pre-request used Node's default "node", so fingerprint registration and generation requests for the same account used different UAs,
+      // making the discrepancy directly observable.
       'User-Agent': 'cli',
       'x-cli-environment': 'production',
       'x-cli-surface': 'cli',
@@ -496,7 +496,7 @@ async function ensureInitialized(apiKey, signal) {
       }),
     ]);
 
-    // 成功：8h + 2h 随机抖动
+    // On success: 8h + up to 2h of random jitter
     const jitter = Math.floor(Math.random() * INIT_JITTER_MS);
     state.nextInitAt = Date.now() + INIT_REFRESH_MS + jitter;
     log('info', 'Fingerprint/lifecycle next refresh', { nextIn: `${(INIT_REFRESH_MS + jitter) / 3600000}h` });
@@ -505,7 +505,7 @@ async function ensureInitialized(apiKey, signal) {
   }
 }
 
-// ── 模型列表 ───────────────────────────────────────
+// ── Model list ───────────────────────────────────────
 const MODELS = [
   // Anthropic
   { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
@@ -545,10 +545,10 @@ const MODELS = [
   { id: 'google/gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite' },
 ];
 
-// ── 工具函数 ───────────────────────────────────────
+// ── Utility functions ───────────────────────────────────────
 
-// CLI 的 slug 规则：对**完整工作目录**做 slugify（@sindresorhus/slugify），空则 "root"，无随机后缀；
-// 同一个 slug 也是 CLI 本地会话目录名。所以 slug 与 config.workingDir 同源：slug = slugify(workingDir)。
+// CLI slug rules: slugify the **full working directory** (@sindresorhus/slugify), fall back to "root" if empty, and add no random suffix.
+// The CLI also uses this slug as its local session directory name. The slug is derived from config.workingDir: slug = slugify(workingDir).
 function slugifyProjectPath(p) {
   const s = String(p || '')
     .toLowerCase()
@@ -572,10 +572,10 @@ function getDateStr() {
 }
 
 
-// ── CC 请求体构建 ─────────────────────────────────
+// ── Build the CC request body ─────────────────────────────────
 
 /**
- * params.system 的块形态（toWireSystem），非末块补 \n，可带缓存断点。
+ * Block format for params.system (toWireSystem): append \n to all but the last block; cache breakpoints are supported.
  * @typedef {Object} CcSystemBlock
  * @property {'text'} type
  * @property {string} text
@@ -583,7 +583,7 @@ function getDateStr() {
  */
 
 /**
- * messages 里的内容块联合类型：text / image / reasoning / tool-call / tool-result。
+ * Union type for content blocks in messages: text / image / reasoning / tool-call / tool-result.
  * @typedef {Object} CcTextPart
  * @property {'text'} type
  * @property {string} text
@@ -609,20 +609,20 @@ function getDateStr() {
  */
 
 /**
- * wire 格式的单条消息（buildCcRequest 的 ccMessages 元素）。
+ * A single message in wire format (an element of buildCcRequest's ccMessages).
  * @typedef {Object} CcMessage
  * @property {'user'|'assistant'|'tool'} role
  * @property {CcContentPart[]} content
  */
 
 /**
- * 信封 params 块。
+ * The envelope's params block.
  * @typedef {Object} CcRequestParams
  * @property {string} model
  * @property {CcMessage[]} messages
  * @property {CcSystemBlock[]} [system]
  * @property {number} max_tokens
- * @property {true} stream            // CC API 总是 stream
+ * @property {true} stream            // The CC API always streams
  * @property {number} [temperature]
  * @property {string} [reasoning_effort]
  * @property {{ name: string, description: string, input_schema: object }[]} tools
@@ -631,7 +631,7 @@ function getDateStr() {
  */
 
 /**
- * /v1/generate 的 9 键信封（threadId 由 forwardToCC 重排时插入）。
+ * 9-key envelope for /v1/generate (forwardToCC inserts threadId when reordering the keys).
  * @typedef {Object} CcRequestBody
  * @property {{ workingDir: string, date: string, environment: string, structure: string[],
  *   isGitRepo: boolean, currentBranch: string, mainBranch: string, gitStatus: string,
@@ -650,11 +650,11 @@ function getDateStr() {
 function buildCcRequest(openaiReq) {
   const { model, messages, max_tokens, temperature, tools, stream, reasoning_effort, tool_choice, parallel_tool_calls, prompt_cache_key } = openaiReq;
 
-  // 提取系统提示：OpenAI 的 system / developer 都映射为系统提示。
-  // 形态对齐 CLI 的 toWireSystem —— **块数组**，非最后一块补 \n，cache_control 逐块保留。
-  // （CLI 的 composeSystemPrompt：基础提示词是字符串时发字符串、是 sections 时发块数组；
-  //   真机验证两种形态服务端都接受，见 PROTOCOL-FACTS-1.53.1.md。这里统一用块数组，
-  //   才能把客户端标在 system 上的缓存断点原样送上去。）
+  // Extract the system prompt: OpenAI's system and developer roles both map to the system prompt.
+  // Match the CLI's toWireSystem format: use a **block array**, append \n to all but the last block, and preserve cache_control on each block.
+  // (The CLI's composeSystemPrompt sends a string when the base prompt is a string and a block array when it consists of sections.
+  //   Testing with the actual CLI confirmed that the server accepts both formats; see PROTOCOL-FACTS-1.53.1.md. Here we always use a block array
+  //   so that cache breakpoints the client sets on system can be forwarded unchanged.)
   const systemMsgs = messages.filter(m => m.role === 'system' || m.role === 'developer');
   const systemBlocks = [];
   for (const m of systemMsgs) {
@@ -676,7 +676,7 @@ function buildCcRequest(openaiReq) {
   const chatMessages = messages.filter(m => m.role !== 'system' && m.role !== 'developer');
 
   // Build tool_call_id → tool_name reverse lookup
-  // 名字原样透传（理由见 toWireToolName 删除处的注释）。
+  // Pass names through unchanged (see the comment where toWireToolName was removed for the rationale).
   const toolNameMap = {};
   for (const msg of chatMessages) {
     if (msg.role === 'assistant' && msg.tool_calls) {
@@ -688,18 +688,18 @@ function buildCcRequest(openaiReq) {
     }
   }
 
-  // 转换 messages 为 CC 格式
+  // Convert messages to CC format
   const ccMessages = chatMessages.map(msg => {
     if (msg.role === 'user') {
       if (typeof msg.content === 'string') {
         return { role: 'user', content: [{ type: 'text', text: msg.content }] };
       }
-      // 多模态：数组 content 原样透传（text + image_url → CC image 格式）
+      // Multimodal: pass array content through (text + image_url → CC image format).
       if (Array.isArray(msg.content)) {
         const parts = msg.content.map(part => {
           if (part.type === 'image_url') {
             const url = part.image_url?.url || '';
-            // CC CLI 真实格式: { type: "image", image: "data:<mime>;base64,...", mimeType: "<mime>" }
+            // Actual CC CLI format: { type: "image", image: "data:<mime>;base64,...", mimeType: "<mime>" }
             const mediaType = /^data:([^;,]+)/.exec(url)?.[1];
             const imagePart = { type: 'image', image: url };
             if (mediaType) imagePart.mimeType = mediaType;
@@ -713,9 +713,9 @@ function buildCcRequest(openaiReq) {
     }
     if (msg.role === 'assistant') {
       const parts = [];
-      // 思考内容必须回传：CC 在 thinking 模式下校验 reasoning 是否随历史带回，
-      // 丢弃会让上游直接拒绝。次序也必须与 CC CLI 的抓包格式一致 ——
-      // [reasoning, text, tool-call]，reasoning 在最前。
+      // Reasoning must be sent back: in thinking mode, CC checks that reasoning is included in the conversation history.
+      // If it is omitted, the upstream server rejects the request outright. The order must also match the captured CC CLI traffic:
+      // [reasoning, text, tool-call], with reasoning first.
       if (msg.reasoning_content) {
         parts.push({ type: 'reasoning', text: msg.reasoning_content });
       }
@@ -725,8 +725,8 @@ function buildCcRequest(openaiReq) {
         for (const part of msg.content) {
           if (!part) continue;
           if (part.type === 'text') parts.push(part);
-          // 客户端直接把 reasoning 放在 content 数组里时同样透传；
-          // 已有 reasoning_content 字段则不重复
+          // Also pass through reasoning supplied directly in the content array;
+          // Do not duplicate it if a reasoning_content field is already present.
           else if (part.type === 'reasoning' && !msg.reasoning_content) parts.push(part);
         }
       }
@@ -743,7 +743,7 @@ function buildCcRequest(openaiReq) {
       return { role: 'assistant', content: parts };
     }
     if (msg.role === 'tool') {
-      // toolName 与上面 tool-call 里的一致（同一张 map），不重命名
+      // Use the same toolName as in the tool-call above (from the same map); do not rename it.
       return {
         role: 'tool',
         content: [{
@@ -754,13 +754,13 @@ function buildCcRequest(openaiReq) {
         }],
       };
     }
-    // 未知 role 兜底：归一化为 user 并保证 content 为数组，避免 CC 校验拒绝
+    // Fallback for an unknown role: normalize it to user and ensure content is an array to avoid CC validation errors.
     return { role: 'user', content: [{ type: 'text', text: String(msg.content ?? '') }] };
   });
 
-  // 缓存断点：system 是块数组，断点可以原样留在 system 上（CLI 的 systemSections[].cache 同义）。
-  // 客户端已在任意消息块 / system 块上打过断点就保留；否则若给了 OpenAI 系的 prompt_cache_key，
-  // 把断点落在 system 最后一块 —— 缓存按前缀计算，system 正是最前的那段前缀。
+  // Cache breakpoints: system is a block array, so breakpoints can stay on its blocks unchanged (equivalent to the CLI's systemSections[].cache).
+  // Preserve any breakpoints the client has already set on message or system blocks. Otherwise, if an OpenAI-style prompt_cache_key is provided,
+  // set a breakpoint on the last system block. Caching is prefix-based, and system is the first part of that prefix.
   const hasCacheMarker = systemBlocks.some(b => b.cache_control) || ccMessages.some(msg =>
     Array.isArray(msg.content) && msg.content.some(part => part?.cache_control));
   if (prompt_cache_key && !hasCacheMarker && systemBlocks.length) {
@@ -769,7 +769,7 @@ function buildCcRequest(openaiReq) {
 
   const body = {
     config: {
-      // 伪造的项目目录（不再发宿主真实 cwd）；environment 用伪装的平台词，与指纹保持自洽
+      // Use a fabricated project directory (no longer send the host's actual cwd) and a spoofed platform label in environment that matches the fingerprint.
       workingDir: DEVICE_PROFILE.projectDir,
       date: getDateStr(),
       environment: DEVICE_PROFILE.platform,
@@ -782,40 +782,40 @@ function buildCcRequest(openaiReq) {
     },
     memory: null,
     taste: null,
-    skills: null,          // CLI 发 null，不是空串
+    skills: null,          // The CLI sends null, not an empty string.
     permissionMode: 'standard',
     mode: CFG.cliMode || 'agent',
-    // threadId 需为合法 UUID，否则整键省略（CLI 的 toWireThreadId）—— 在 forwardToCC 拿到 sessionId 后补
+    // threadId must be a valid UUID; otherwise, omit the key entirely (CLI's toWireThreadId). Populate it in forwardToCC once sessionId is available.
     params: {
       model: model || 'deepseek/deepseek-v4-flash',
       messages: ccMessages,
       max_tokens: max_tokens ? Math.min(Math.max(max_tokens + 2048, 4096), 200000) : 64000,
-      stream: true,  // CC API 总是 stream
+      stream: true,  // The CC API always streams.
     },
   };
 
-  // 条件字段
+  // Conditional fields
   if (systemBlocks.length) {
     body.params.system = systemBlocks;
   } else if (CFG.emptySystemPlaceholder) {
-    // CC 上游在 params.system 缺省时会注入自身约 7.5K token 的默认提示词（进入
-    // 默认上下文/前缀路径），既产生大量 cached tokens 又污染对话（模型会以为
-    // 自己在 CC 的可执行目录里，见 issue #17）。发一个空格占位即可绕过，
-    // 真机验证 prompt_tokens 从 7653 降到 85。
-    // 默认开启；config.json 设 "emptySystemPlaceholder": false 或环境变量
-    // CC_EMPTY_SYSTEM_PLACEHOLDER=false 可关闭（回到原生的缺省行为）。
+    // When params.system is omitted, upstream CC injects its own default prompt of about 7.5K tokens (using
+    // the default context/prefix path), generating many cached tokens and polluting the conversation (the model thinks
+    // it is in CC's executable directory; see issue #17). A single space as a placeholder bypasses this.
+    // Testing on a real device confirmed that prompt_tokens dropped from 7653 to 85.
+    // Enabled by default. Set "emptySystemPlaceholder": false in config.json or the environment variable
+    // CC_EMPTY_SYSTEM_PLACEHOLDER=false to disable it (restoring the native behavior when the field is omitted).
     body.params.system = [{ type: 'text', text: ' ' }];
   }
   if (temperature !== undefined) {
     body.params.temperature = temperature;
   }
   if (reasoning_effort !== undefined) {
-    // CC 上游仅支持 "low"|"medium"|"high"|"xhigh"|"max"，不支持 "none"。映射 "none" -> "low"
+    // Upstream CC supports only "low"|"medium"|"high"|"xhigh"|"max", not "none". Map "none" -> "low".
     body.params.reasoning_effort = reasoning_effort === 'none' ? 'low' : reasoning_effort;
   }
-  // CLI 总是下发 tools（没有工具时是空数组）—— 空数组与缺键在 wire 上可观测，这里对齐
-  // CLI 的 toWireTools：只有 name / description / input_schema，没有 type 字段；
-  // 且**不做**任何名字重写（理由见下面「工具名重写整段删除」的注释）
+  // The CLI always sends tools (an empty array if there are no tools). An empty array and an omitted key are distinguishable on the wire, so match the CLI here.
+  // The CLI's toWireTools includes only name / description / input_schema, with no type field;
+  // it **never** rewrites names (see the comment below on why all tool-name rewriting was removed).
   body.params.tools = (tools || []).map(t => ({
       name: t.function?.name || t.name || '',
       description: t.function?.description || t.description || '',
@@ -823,8 +823,8 @@ function buildCcRequest(openaiReq) {
     }));
   if (tool_choice !== undefined) {
     if (tool_choice === 'none' || (typeof tool_choice === 'object' && tool_choice?.type === 'none')) {
-      // none 表示本轮禁用工具：CC 上游 tool_choice 枚举只有 auto / any / tool，
-      // 传 none 会被 CC 以 400 拒绝。语义上清空 tools 且不下发 tool_choice。
+      // none disables tools for this turn. Upstream CC's tool_choice enum only allows auto / any / tool;
+      // CC rejects none with a 400. To preserve the semantics, clear tools and omit tool_choice.
       body.params.tools = [];
     } else if (typeof tool_choice === 'string') {
       const map = { 'auto': 'auto', 'required': 'any' };
@@ -843,33 +843,33 @@ function buildCcRequest(openaiReq) {
   return body;
 }
 
-// ── 工具名为什么一个都不重命名（已删掉的别名表的墓志铭） ──────────────
-// 上游 d063b47 曾引入一张 4 项别名表并作用于 params.tools[].name。查 CLI 源码后
-// （command-code@1.54.0 dist/cli.mjs）确认：**wire 协议里没有工具重命名这回事**。
+// ── Why no tool names are rewritten (an epitaph for the deleted alias table) ──────────────
+// Upstream d063b47 introduced a four-entry alias table and applied it to params.tools[].name. A review of the CLI source
+// (command-code@1.54.0 dist/cli.mjs) confirmed that **the wire protocol does not rename tools**.
 //
-// CLI 里确实存在两个改名的函数，但都不适用于反代：
+// The CLI does have two renaming functions, but neither applies to the reverse proxy:
 //
 //   toWireToolName(e){return e===rw?nw:e}      // rw="tool_search" → nw="search_tools"
-//     —— 只作用在 toWireMessages（tool-call 与 tool-result，两边同名），
-//        不作用在 toWireTools（声明原样下发）。它的存在前提是 CLI 自己退役过
-//        tool_search 这个名字：createRetiredToolSearchTool 给的 visible:()=>false，
-//        该工具从不进 params.tools，只有重放旧会话时历史里才会残留这个旧名。
+//     -- Applies only in toWireMessages (tool-call and tool-result use the same name),
+//        not in toWireTools (declarations are sent unchanged). This exists because the CLI itself retired
+//        the name tool_search: createRetiredToolSearchTool sets visible:()=>false,
+//        so the tool never appears in params.tools. The old name only lingers in the history when replaying old sessions.
 //
-//   resolveToolNameAlias(ow 表)                 // bash_output/task_output/read_multiple_files
-//     —— 被工具执行器调用：模型喊了退役名时本地按新名跑，回一句给模型看的
-//        "Repair note"，并按 defaults 补参（task_output 会补 wait:"exit"）。
-//        这是执行语义、不是 wire 变换。
+//   resolveToolNameAlias(ow table)                 // bash_output/task_output/read_multiple_files
+//     -- Called by the tool executor: when the model calls a retired name, it runs the tool locally under the new name, sends the model a
+//        "Repair note", and fills in missing arguments from defaults (task_output gets wait:"exit").
+//        This is execution behavior, not a wire transformation.
 //
-// 反代没有这个前提：params.tools 由下游客户端给出，proxy 没有 catalog、没有退役名，
-// 请求里出现的每个名字对 proxy 来说都是当前名。若强行重命名，一旦客户端恰好声明了
-// 一个叫 tool_search 的工具，就会变成「声明 tool_search、消息 search_tools」——
-// 下游按自己声明的名字派发不到工具（issue #36 / #37 的根因）。
+// The reverse proxy has no such premise: params.tools comes from the downstream client, and the proxy has no catalog or retired names.
+// Every name in the request is current as far as the proxy is concerned. If names are forcibly rewritten and a client happens to declare
+// a tool named tool_search, the declaration will say tool_search while the messages say search_tools.
+// The downstream client then cannot dispatch the call using the name it declared (the root cause of issues #36 / #37).
 //
-// 因此这里全程原样透传。若将来真要支持「重放真实 CLI 旧会话」，正确做法是**入站**
-// 归一化 + 显式开关，并连 defaults 一起补，与 resolveToolNameAlias 同语义；
-// 绝不要做成「上行改、下行不改」。
+// So pass names through unchanged in both directions. If replay of actual legacy CLI sessions is ever needed, use **inbound**
+// normalization behind an explicit switch and fill in defaults as well, matching the semantics of resolveToolNameAlias;
+// never rewrite names upstream but leave them unchanged downstream.
 
-// CLI 的 toWireToolOutput：只取文本块，用 '\n' 拼接
+// The CLI's toWireToolOutput keeps only text blocks and joins them with '\n'.
 function toWireToolOutputValue(content) {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -882,17 +882,17 @@ function tryParseJSON(str) {
   try { return JSON.parse(str); } catch { return {}; }
 }
 
-// ── CC NDJSON → OpenAI SSE 转换 ────────────────────
+// ── CC NDJSON to OpenAI SSE conversion ────────────────────
 
 function createSseTranslator(model, completionId, created) {
-  // 是否见过终态 finish 事件。CLI 用同一个标志判定「流是不是被截断了」。
+  // Whether a terminal finish event has been seen. The CLI uses the same flag to detect a truncated stream.
   let sawFinish = false;
   let chunkIndex = 0;
   let sentRole = false;
   let finishReason = null;
   let unsupportedFinishReason = null;
-  // 只承载「上游连接失败族」的 finishReason（见 toOpenAIFinishReason 的说明）：
-  // 不认识的结束原因折成 stop 正常收尾，不再进这里。
+  // Only holds finishReason values for upstream connection failures (see the toOpenAIFinishReason comment):
+  // Unrecognized finish reasons map to stop and end the stream normally without reaching this branch.
   let usage = null;
   let toolCallIndex = 0;
 
@@ -902,7 +902,7 @@ function createSseTranslator(model, completionId, created) {
     inputTokens: 0,
     outputTokens: 0,
     cachedInputTokens: 0,
-    /** 解析一行 NDJSON，返回 OpenAI chunk 数组 */
+    /** Parse one NDJSON line and return an array of OpenAI chunks. */
     parseLine(line) {
       const trimmed = line.trim();
       if (!trimmed || trimmed === '[DONE]' || trimmed.startsWith(':')) return null;
@@ -919,7 +919,7 @@ function createSseTranslator(model, completionId, created) {
         case 'reasoning-start':
         case 'start':
         case 'start-step':
-          // 忽略，无用户可见内容
+          // Ignore; no user-visible content.
           break;
 
         case 'text-delta': {
@@ -986,12 +986,12 @@ function createSseTranslator(model, completionId, created) {
           if (OPENAI_FINISH_REASONS.has(fr)) {
             out.push(makeChunk(completionId, created, model, {}, fr, openaiUsage));
           } else {
-            // 走到这里只剩「上游连接失败族」（upstream_error；CC 在 provider 返回空
-            // 响应时发的裸 'error' 已在 mapFinishReason 里并入它）。原样写进 SSE 会让
-            // 严格客户端把整条流判成反序列化失败（GrokZen：unknown variant `error`），
-            // 且丢失「可重试」信号。交回流尾 incompleteDetail()，按可重试错误上报。
-            // 不认识的结束原因（实测 'other'）不在这里 —— toOpenAIFinishReason 已把它
-            // 折成 stop，因为它表示「这一轮结束了」，不是「没完成」。
+            // Only the upstream connection failure family remains here (upstream_error; the bare 'error' CC emits when a provider returns an empty
+            // response is already mapped to it by mapFinishReason). Writing it to SSE verbatim would make
+            // strict clients fail to deserialize the entire stream (GrokZen: unknown variant `error`)
+            // and lose the retryable signal. Leave it to incompleteDetail() at the end of the stream to report it as a retryable error.
+            // Unrecognized finish reasons ('other' was observed in testing) do not reach this point. toOpenAIFinishReason already maps them
+            // to stop because they mean "this turn ended," not "the turn did not complete."
             unsupportedFinishReason = fr;
           }
           break;
@@ -1000,8 +1000,8 @@ function createSseTranslator(model, completionId, created) {
         case 'error': {
           const msg = event.error?.message || event.message || 'Unknown error';
           this.upstreamError = mapCcEventError(event);
-          // 先映射再记日志，并把上游自带的状态/可重试性一并打出 ——
-          // 排查容量/限流类问题时，真正需要的就是这两个字段
+          // Map before logging, and include the status and retryability supplied by upstream.
+          // These are the two fields that matter when diagnosing capacity or rate-limit issues.
           log('warn', 'CC stream error', {
             message: msg,
             upstreamStatus: this.upstreamError.reportedStatus,
@@ -1026,20 +1026,20 @@ function createSseTranslator(model, completionId, created) {
       return out.length > 0 ? out : null;
     },
 
-    /** 这次上游流若没有正常走完 finish，返回可读原因；正常则为 null。 */
+    /** Return a readable reason if the upstream stream did not finish normally; otherwise return null. */
     incompleteDetail() {
       const standard = incompleteUpstreamDetail(sawFinish, finishReason);
       if (standard) return standard;
       if (!unsupportedFinishReason) return null;
-      // 到这里只剩上游连接失败族（'upstream_error'），措辞与 network/connection-error
-      // 一致。末句保留作防御：不认识的结束原因已由 toOpenAIFinishReason 折成 stop，
-      // 不再走这条路径。
+      // Only the upstream connection failure family ('upstream_error') remains here. Use the same wording as for network/connection-error.
+      // Keep the last sentence as a safeguard: toOpenAIFinishReason already maps unrecognized finish reasons to stop,
+      // so they no longer take this path.
       return unsupportedFinishReason === 'upstream_error'
         ? 'provider reported an upstream connection failure'
         : `provider reported an unsupported finish reason (${unsupportedFinishReason})`;
     },
 
-    /** 获取 SSE 结束标记 */
+    /** Get the SSE end marker. */
     getDoneEvent() {
       return 'data: [DONE]\n\n';
     },
@@ -1069,14 +1069,14 @@ function normalizeUsage(u) {
   }
 }
 
-// CC 的 inputTokens 是「总数」（含缓存命中部分），而 Anthropic 的 input_tokens 只计
-// 非缓存部分 —— 官方 SDK 注释：Total input tokens in a request is the summation of
-// `input_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens`。
-// 直接把 CC 的 inputTokens 当 input_tokens 转发，会让下游把两者当成互不重叠的两部分，
-// 相加后约为真实输入的两倍（issue #25）。
+// CC's inputTokens is the total, including cache hits, while Anthropic's input_tokens counts only
+// uncached tokens. The official SDK comment reads: Total input tokens in a request is the summation of
+// `input_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens`.
+// Forwarding CC's inputTokens directly as input_tokens makes downstream consumers treat the two counts as non-overlapping,
+// so adding them yields roughly twice the actual input count (issue #25).
 //
-// CC 实际已经算好：inputTokenDetails.noCacheTokens（实测 noCacheTokens + cacheReadTokens
-// === inputTokens）。优先采用该字段；缺失时回退到减法，保证老版本上游也能得到正确值。
+// CC already computes inputTokenDetails.noCacheTokens (tests confirmed noCacheTokens + cacheReadTokens
+// === inputTokens). Prefer this field and fall back to subtraction if it is missing, so older upstream versions still yield the correct count.
 function anthropicInputTokens(usage, noCacheOverride) {
   const u = usage || {};
   if (typeof noCacheOverride === 'number' && noCacheOverride >= 0) return noCacheOverride;
@@ -1087,22 +1087,22 @@ function anthropicInputTokens(usage, noCacheOverride) {
   return Math.max(0, (u.inputTokens || 0) - cacheRead - cacheWrite);
 }
 
-// 上游 finishReason → 本代理内部规范化取值。
-// 对齐 CLI 的 normalizeStopReason2 / isNetworkFailureFinish（command-code@1.54.0）：
+// Upstream finishReason → normalized internal proxy value.
+// Match the CLI's normalizeStopReason2 / isNetworkFailureFinish (command-code@1.54.0):
 //   tool_use | tool-calls | tool_calls                    → tool_calls
 //   length | max_tokens | max_output_tokens
 //          | model_context_window_exceeded                → length
 //   error | /^(network|connection|upstream)[-_\s]?error$/i → upstream_error
-//   pause_turn                                            → pause_turn（原样保留）
-// 关键点：'length' 家族**不止 'length' 一个值**。max_output_tokens 与
-// model_context_window_exceeded 都是「输出被截断」，折成 stop/end_turn 等于
-// 把半截回答谎报成完整回答。未知值一律原样返回，宁可让它露出来也不要静默折成 stop。
-// 这里只是**内部**词汇表：露出来的值到出口会由 toOpenAIFinishReason 处理（连接失败族
-// 保原值走可重试 502，其余折成 stop），不会以非法 finish_reason 透给客户端。
+//   pause_turn                                            → pause_turn (unchanged)
+// Key point: the 'length' family **includes more than just 'length'**. Both max_output_tokens and
+// model_context_window_exceeded mean the output was truncated. Mapping either to stop/end_turn
+// misreports a partial answer as complete. Return unknown values unchanged rather than silently mapping them to stop.
+// This vocabulary is **internal** only. toOpenAIFinishReason handles those values before they go out (connection failures
+// retain their values and become retryable 502s; everything else maps to stop), so clients never see an invalid finish_reason.
 //
-// 例外：裸 'error' 必须并进 upstream_error。Command Code 在 provider 返回空响应时
-// 发 `finish` + `finishReason:"error"`；它不是可透出的业务值，原样返回会变成非法的
-// OpenAI finish_reason（严格客户端整条流反序列化失败），也会丢掉可重试语义。
+// Exception: bare 'error' must be mapped to upstream_error. When a provider returns an empty response, Command Code
+// emits `finish` + `finishReason:"error"`. This is not a valid passthrough value: returning it unchanged produces an invalid
+// OpenAI finish_reason (strict clients fail to deserialize the entire stream) and loses the retryable signal.
 function mapFinishReason(reason) {
   const r = String(reason ?? '').trim().toLowerCase();
   if (!r) return 'stop';
@@ -1113,16 +1113,16 @@ function mapFinishReason(reason) {
   return r;
 }
 
-// 上游「没有正常走完」的两种情形，CLI 都当成可重试的 502：
-//   · 流里根本没有 finish 事件 —— "Stream ended unexpectedly before completion
+// The CLI treats both ways an upstream stream can fail to finish normally as retryable 502s:
+//   - No finish event in the stream at all: "Stream ended unexpectedly before completion
 //     (no finish event) — response was truncated"
-//   · provider 报 network/connection/upstream-error —— isNetworkFailureFinish
-// 返回 null 表示这次流是正常结束的。
+//   - The provider reports network/connection/upstream-error: isNetworkFailureFinish
+// A null return means the stream ended normally.
 //
-// sawFinish 的口径是「上游给过任何完成信号」：终态 finish，以及本代理一直在处理的
-// finish-step。（'finish-step' 在 CLI 的事件集里不存在 —— 见 proxy.mjs 各处注释 ——
-// 但既然代理认它，就不能让它变成「没完成」，否则会把原本正常的响应误判成 502。
-// 真正要拦的是「一个完成信号都没有就断了」。）
+// sawFinish means upstream sent any completion signal: either a terminal finish or
+// finish-step, which this proxy has always handled. ('finish-step' is not in the CLI's event set; see comments throughout proxy.mjs.
+// But since the proxy recognizes it, treating it as incomplete would misclassify a valid response as a 502.
+// Only flag streams that end without any completion signal.)
 function incompleteUpstreamDetail(sawFinish, finishReason) {
   if (!sawFinish) return 'no finish event';
   if (finishReason === 'upstream_error') return 'provider reported an upstream connection failure';
@@ -1132,8 +1132,8 @@ function incompleteUpstreamDetail(sawFinish, finishReason) {
 function incompleteUpstreamError(detail) {
   return {
     status: 502,
-    // retry_after 同时放在 body 里与顶层：sendJSON 只发 body，
-    // 而 sendAnthropicError / sendResponsesError 需要单独的形参。
+    // Include retry_after both in the body and at the top level: sendJSON sends only the body,
+    // while sendAnthropicError / sendResponsesError require it as a separate parameter.
     body: {
       error: {
         message: `Upstream stream ended without a completion finish (${detail}) — response was truncated`,
@@ -1145,7 +1145,7 @@ function incompleteUpstreamError(detail) {
   };
 }
 
-// ── 错误映射 ───────────────────────────────────────
+// ── Error mapping ───────────────────────────────────────
 const CC_STATUS_MAP = {
   400: { status: 400, type: 'invalid_request_error' },
   401: { status: 401, type: 'authentication_error' },
@@ -1172,8 +1172,8 @@ function mapCcError(ccStatus, ccBody) {
       message = parsed.error?.message || parsed.message || message;
       rawType = parsed.error?.type || parsed.type || null;
       rawCode = parsed.error?.code || parsed.code || null;
-      // 上游错误体：{"success":false,"error":{"code":"BAD_REQUEST"|"USAGE_EXCEEDED",...}}
-      // code 是上游的机器可读错误分类（BAD_REQUEST / USAGE_EXCEEDED 等），透出来便于下游 SDK 与运维判定
+      // Upstream error body: {"success":false,"error":{"code":"BAD_REQUEST"|"USAGE_EXCEEDED",...}}
+      // code is the upstream machine-readable error category (BAD_REQUEST / USAGE_EXCEEDED, etc.). Expose it so downstream SDKs and operators can classify the error.
       code = parsed.error?.code || parsed.code || null;
     } catch {
       message = ccBody.slice(0, 200) || message;
@@ -1208,7 +1208,7 @@ function mapCcError(ccStatus, ccBody) {
     };
   }
 
-  // CC 429 响应可能带 retry-after
+  // CC 429 responses may include retry-after.
   if (ccStatus === 429) {
     return {
       status: 429,
@@ -1226,12 +1226,12 @@ function mapCcError(ccStatus, ccBody) {
 function mapCcEventError(event) {
   const message = event.error?.message || event.message || 'Unknown CC error';
   const code = event.error?.code || event.code || null;
-  // 上游 error 事件除了 message 还可能自带 statusCode / isRetryable ——
-  // CLI 的 readStreamErrorEvent 读的正是这两个字段，取值链是
+  // In addition to message, upstream error events may carry statusCode / isRetryable.
+  // The CLI's readStreamErrorEvent reads these two fields using the following lookup chain:
   //   parseEmbeddedErrorJSON(message)?.status ?? error.statusCode ?? null
-  // 原实现只看 message 里的 "<NNN>" 前缀，statusCode 一律被丢掉，
-  // 于是 429 / 503 这类「该退避重试」的信号在代理这一层被抹平成 502「服务端错误」：
-  // 客户端不再按限流退避，监控也会把它错误归类成后端故障。
+  // The original implementation checked only the "<NNN>" prefix in message and always discarded statusCode,
+  // so the proxy turned signals to back off and retry, such as 429 / 503, into generic 502 "server errors":
+  // clients no longer backed off in response to rate limits, and monitoring misclassified them as backend failures.
   const statusMatch = message.match(/^<(\d{3})>/);
   const reportedStatus = statusMatch
     ? Number(statusMatch[1])
@@ -1239,9 +1239,9 @@ function mapCcEventError(event) {
   const ccStatus = reportedStatus ?? 502;
   const mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
 
-  // 与 mapCcError 保持一致：账户级余额耗尽走 402（OMP 传输层不会本地重试
-  // 429/408/5xx 之外的状态码，402 会直接冒泡到凭证轮换，而不是本地睡眠
-  // 重试同一个已耗尽的 key 最多 6 次）。
+  // Match mapCcError: return 402 when the account balance is exhausted (the OMP transport retries locally only for
+  // 429/408/5xx, so 402 goes straight to credential rotation instead of waiting locally and
+  // retrying the same depleted key up to 6 times).
   const isQuota = /insufficients+(?:credits|balance)|weekly usage limit|usage_limit_reached|quotas+(?:exceeded|reached)|free.?usage.?limit|go.?usage.?limit/i.test(message)
     || ccStatus === 402;
   if (isQuota) {
@@ -1267,7 +1267,7 @@ function mapCcEventError(event) {
     body: { error: { message, type: mapped.type, ...(code ? { code } : {}) } } };
 }
 
-// ── HTTP 请求处理 ──────────────────────────────────
+// ── HTTP request handling ──────────────────────────────────
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -1275,9 +1275,9 @@ function readBody(req) {
     let totalSize = 0;
     let settled = false;
     let drained = 0;
-    // 413 拒绝后转入排空模式：继续读取并丢弃剩余请求体，保持 keep-alive 连接可复用，
-    // 让客户端明确收到 413 而不是 Connection reset（issue #7）。
-    // 但若客户端无视 413 持续上传超过 DRAIN_LIMIT，则强制掐断，不无限吞带宽。
+    // After rejecting with 413, switch to drain mode: keep reading and discarding the remaining request body so the keep-alive connection can be reused
+    // and the client receives a 413 rather than Connection reset (issue #7).
+    // If the client ignores the 413 and keeps uploading past DRAIN_LIMIT, forcibly close the connection rather than consuming bandwidth indefinitely.
     const DRAIN_LIMIT = 32 * 1024 * 1024;
     req.on('data', c => {
       if (settled) {
@@ -1290,9 +1290,9 @@ function readBody(req) {
         settled = true;
         chunks.length = 0;
         const mb = Math.round(MAX_BODY_SIZE / 1024 / 1024);
-        // 只报上限等于让人去猜自己超了多少 —— 客户端要据此决定"拆请求"还是"去申请提额"。
-        // nginx 开了 proxy_request_buffering 时会带 Content-Length，据此给出真实体积；
-        // 没有该头（chunked）时退回"已收到多少"，并标注它是下界。
+        // Reporting only the limit leaves clients guessing how far over it they are. They need that information to decide whether to "split the request" or "request a higher limit".
+        // When nginx has proxy_request_buffering enabled, it sends Content-Length, which gives the actual size.
+        // Without that header (chunked), report the amount received so far and label it as a lower bound.
         const declared = Number.parseInt(req.headers['content-length'] ?? '', 10);
         const known = Number.isFinite(declared) && declared > 0;
         const bytes = known ? declared : totalSize;
@@ -1321,11 +1321,11 @@ function readBody(req) {
   });
 }
 
-// 下游背压：res.write() 返回 false 表示 socket 写缓冲已超 highWaterMark（消费者跟不上）。
-// 忽略它会让整个上游流在内存中无界堆积 —— 客户端不读时 RSS 随上游流一起增长（issue #20）。
-// 必须同时监听 close/error，否则客户端断连会让请求协程永久挂起。
-// CLIENT_DRAIN_TIMEOUT_MS > 0 时额外加一道空闲看门狗：超时则 destroy 该响应，
-// 由此触发既有的 res 'close' 处理器 → aborted=true → 中止 CC 上游，无需改动各调用点。
+// Downstream backpressure: res.write() returning false means the socket write buffer has exceeded highWaterMark (the consumer cannot keep up).
+// Ignoring it lets the upstream stream accumulate in memory without bound. If the client stops reading, RSS grows as upstream data arrives (issue #20).
+// Listen for both close and error; otherwise, a client disconnect can leave the request coroutine suspended indefinitely.
+// If CLIENT_DRAIN_TIMEOUT_MS > 0, add an idle watchdog that destroys the response on timeout,
+// triggering the existing res 'close' handler, which sets aborted=true and aborts the upstream CC request without changes at the call sites.
 function waitDrain(res) {
   if (!res.writableNeedDrain) return Promise.resolve();
   return new Promise((resolve) => {
@@ -1350,14 +1350,14 @@ function waitDrain(res) {
   });
 }
 
-// 上游读空闲看门狗：复用单个定时器，避免「每个 chunk 新建一个 setTimeout 且从不清理」。
-// 实测每个待触发定时器滞留约 225B；稳态滞留 = 吞吐 × 超时窗口 × 每响应 chunk 数 × 225B
-// （50 rps × 2000 chunk × 30s ≈ 644MB，非流式 90s 窗口约为其三倍）。
-// arm() 用 refresh() 把窗口重置为「本轮 read 开始」，与原实现语义一致：超时只计 reader.read() 的等待。
+// Upstream read-idle watchdog: reuse a single timer instead of creating a new setTimeout for every chunk and never clearing it.
+// Each pending timer retains about 225B in practice. Steady-state retained memory = throughput × timeout window × chunks per response × 225B
+// (50 rps × 2000 chunks × 30s ≈ 644MB; the 90s non-streaming window retains about three times as much).
+// arm() uses refresh() to restart the window at the start of the current read, preserving the original behavior: the timeout covers only the wait for reader.read().
 function createIdleWatchdog(timeoutMs) {
   let rejectFn = null;
   const expired = new Promise((_, reject) => { rejectFn = reject; });
-  expired.catch(() => {}); // 读循环退出后定时器才触发时，避免 unhandledRejection
+  expired.catch(() => {}); // Avoid unhandledRejection if the timer fires after the read loop exits.
   const timer = setTimeout(() => rejectFn(new Error('STREAM_IDLE_TIMEOUT')), timeoutMs);
   return {
     arm() { timer.refresh(); return expired; },
@@ -1374,16 +1374,16 @@ function sendJSON(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-// ── key 热加载 ──────────────────────────────────────
-// config.json 的 apiKey / fallbackApiKeys 按 mtime 重读：加 key 不用重启服务，
-// 也不用等进程重启窗口。其他配置项仍然只在启动时读（改端口等还是要重启）。
-// 解析失败时保留上一次成功的 key 集合，不让半个文件把整个 key 池清空。
+// ── Hot-reloading keys ──────────────────────────────────────
+// Reload apiKey / fallbackApiKeys from config.json when its mtime changes. Adding a key requires neither a service restart
+// nor waiting for a restart window. Other settings are still read only at startup (port changes, for example, still require a restart).
+// If parsing fails, keep the last successfully loaded key set so a partially written file cannot wipe the key pool.
 const CONFIG_FILE = resolve(__dirname, 'config.json');
 let hotKeyCfg = { mtime: -1, apiKey: null, fallback: [] };
 
 function hotKeys() {
   let mtime;
-  try { mtime = statSync(CONFIG_FILE).mtimeMs; } catch { return hotKeyCfg; } // 没有 config.json：沿用启动时的结果
+  try { mtime = statSync(CONFIG_FILE).mtimeMs; } catch { return hotKeyCfg; } // No config.json: keep the startup result.
   if (mtime === hotKeyCfg.mtime) return hotKeyCfg;
   try {
     const user = JSON.parse(readFileSync(CONFIG_FILE, 'utf8'));
@@ -1398,9 +1398,9 @@ function hotKeys() {
   return hotKeyCfg;
 }
 
-// 有序 fallback key 链：配置/环境变量/本机 CLI 登录，最后是 config.json 的
-// fallbackApiKeys 舰队。getFallbackApiKey() 返回第一个（保持既有调用方语义），
-// forwardWithKeyRotation() 用整条链做上游拒 key 时的轮换。
+// Ordered fallback key chain: configuration, environment variables, local CLI login, and finally the
+// fallbackApiKeys pool from config.json. getFallbackApiKey() returns the first key to preserve behavior for existing callers.
+// forwardWithKeyRotation() rotates through the full chain when the upstream rejects a key.
 function getFallbackKeyChain() {
   const chain = [];
   const keys = hotKeys();
@@ -1442,7 +1442,7 @@ function getApiKey(headers) {
   return getFallbackApiKey();
 }
 
-// ── 备用 key 轮换 ─────────────────────────────────────
+// ── Fallback key rotation ─────────────────────────────────────
 // 401/402/403 are explicit auth/quota statuses. CommandCode also returns
 // HTTP 400 (and 429 RATE_LIMITED for the weekly plan limit) for quota exhaustion, so inspect only 400/429 bodies for
 // quota markers; ordinary validation 400s must pass through unchanged.
@@ -1482,24 +1482,24 @@ async function forwardWithKeyRotation(ccBody, firstKey, incomingHeaders, signal,
       nextKeyPrefix: chain[i + 1].slice(0, 12),
       status: resp.status,
     });
-    await resp.text().catch(() => ''); // 排空弃用响应，避免 socket 悬挂
+    await resp.text().catch(() => ''); // Drain discarded responses to keep sockets from hanging.
   }
   return { resp, key };
 }
 
-// ── 上游 HTTP(S) 代理（issue #18）────────────────────
-// 仅作用于发往 CC 上游的请求（/v1/generate、/provider/v1/models?view=client）。
-// 本地监听、/health 与 npm registry 版本检查都不经过代理。
+// ── Upstream HTTP(S) proxy (issue #18)────────────────────
+// Applies only to requests to the CC upstream (/v1/generate, /provider/v1/models?view=client).
+// The local listener, /health, and npm registry version checks bypass the proxy.
 //
-// 零依赖实现：自己建立 CONNECT 隧道，再用 node:https 复用同一个 socket，
-// 因此不需要 undici / https-proxy-agent，engines >=18 也能用。
-// 注意 Node 原生 fetch 不读 HTTPS_PROXY/HTTP_PROXY；官方的环境变量方案需要
-// Node >= 22.21 / 24.5 并设 NODE_USE_ENV_PROXY=1（README 有说明）。
+// Zero dependencies: open a CONNECT tunnel directly, then reuse the same socket with node:https,
+// so neither undici nor https-proxy-agent is needed, and engines >=18 is supported.
+// Note that Node's native fetch ignores HTTPS_PROXY/HTTP_PROXY. Official support for these environment variables requires
+// Node >= 22.21 / 24.5 and NODE_USE_ENV_PROXY=1 (see the README).
 const UPSTREAM_PROXY = CFG.upstreamProxy || '';
 const PROXY_CONNECT_TIMEOUT_MS = 15000;
 
-// 代理 URL 可能带 user:pass —— 任何日志/错误消息都只允许出现 host:port。
-// （README 承诺「隐私保护日志」，把口令打进启动横幅是直接违反。）
+// The proxy URL may contain user:pass. Show only host:port in logs and error messages.
+// (The README promises "privacy-preserving logs"; printing a password in the startup banner directly violates that promise.)
 function redactProxyUrl(raw) {
   if (!raw) return '(direct)';
   try {
@@ -1515,7 +1515,7 @@ function parseProxyUrl(raw) {
   try {
     u = new URL(raw);
   } catch {
-    // 不回显原串：里面可能就是口令
+    // Do not echo the original string: it may contain a password.
     throw new Error('upstreamProxy is not a valid URL (expected http://host:port)');
   }
   if (u.protocol !== 'http:') {
@@ -1527,7 +1527,7 @@ function parseProxyUrl(raw) {
   return { host: u.hostname, port: Number.parseInt(u.port || '80', 10), auth };
 }
 
-// 启动即校验：写错的代理地址应当立刻拒绝启动，而不是每个请求各 502 一次。
+// Validate at startup: an invalid proxy address should prevent startup rather than cause a 502 on every request.
 if (UPSTREAM_PROXY) {
   try {
     parseProxyUrl(UPSTREAM_PROXY);
@@ -1542,7 +1542,7 @@ if (UPSTREAM_PROXY) {
   });
 }
 
-/** Response 的 headers 需要字符串值；node 的 set-cookie 是数组，展开为多行。 */
+/** Response headers require string values; Node's set-cookie is an array, so emit each value on a separate line. */
 function headersToInit(raw) {
   const out = [];
   for (const [k, v] of Object.entries(raw)) {
@@ -1552,7 +1552,7 @@ function headersToInit(raw) {
   return out;
 }
 
-/** 经 HTTP 代理发上游请求，返回与 fetch 兼容的 Response（.ok/.status/.text()/.body）。 */
+/** Send the upstream request through the HTTP proxy and return a fetch-compatible Response (.ok/.status/.text()/.body). */
 async function proxyFetch(urlStr, options = {}) {
   const proxy = parseProxyUrl(UPSTREAM_PROXY);
   const u = new URL(urlStr);
@@ -1562,7 +1562,7 @@ async function proxyFetch(urlStr, options = {}) {
   const { signal, body } = options;
   const onAbort = (fn) => { if (signal) signal.addEventListener('abort', fn, { once: true }); };
 
-  // 1. CONNECT 隧道 —— 代理只做裸字节转发，TLS 由本端端到端完成
+  // 1. CONNECT tunnel: the proxy only forwards raw bytes; this client handles TLS end to end.
   const rawSocket = await new Promise((resolve, reject) => {
     const connectReq = http.request({
       host: proxy.host,
@@ -1586,7 +1586,7 @@ async function proxyFetch(urlStr, options = {}) {
     connectReq.end();
   });
 
-  // 2. 隧道上做 TLS（证书按目标主机名校验，不做任何降级）
+  // 2. Establish TLS over the tunnel, verifying the certificate against the target hostname without downgrading.
   let socket = rawSocket;
   if (isTls) {
     socket = tls.connect({ socket: rawSocket, servername: u.hostname });
@@ -1597,7 +1597,7 @@ async function proxyFetch(urlStr, options = {}) {
     });
   }
 
-  // 3. 复用隧道 socket 发请求
+  // 3. Reuse the tunnel socket to send the request.
   return await new Promise((resolve, reject) => {
     const mod = isTls ? https : http;
     const req = mod.request({
@@ -1608,8 +1608,8 @@ async function proxyFetch(urlStr, options = {}) {
       headers: options.headers || {},
       createConnection: () => socket,
     }, (res) => {
-      // 204/205/304 按规范不允许带 body，Response 构造器会直接抛 —— 这两个状态必须传 null，
-      // 同时把连接排空，避免隧道 socket 悬着。
+      // Per spec, 204/205/304 cannot have a body, and the Response constructor will throw if given one. Pass null for these two statuses,
+      // and drain the connection to keep the tunnel socket from hanging.
       const nullBodyStatus = res.statusCode === 204 || res.statusCode === 205 || res.statusCode === 304;
       if (nullBodyStatus) { try { res.resume(); } catch {} }
       resolve(new Response(nullBodyStatus ? null : Readable.toWeb(res), {
@@ -1625,17 +1625,17 @@ async function proxyFetch(urlStr, options = {}) {
   });
 }
 
-/** 上游请求入口：配了代理走隧道，否则用原生 fetch（默认路径行为完全不变）。 */
+/** Upstream request entry point: use the tunnel if a proxy is configured; otherwise use native fetch (default behavior is unchanged). */
 function upstreamFetch(urlStr, options) {
   return UPSTREAM_PROXY ? proxyFetch(urlStr, options) : fetch(urlStr, options);
 }
 
-// ── 流式转发 ────────────────────────────────────────
+// ── Streaming passthrough ────────────────────────────────────────
 
-// ── 多 key 池：OMP 凭据库里的 key 并入轮换链 ─────────────────
-// 客户端（OMP）只会发一个 bearer。key 池取自 OMP 的凭据库（`/login command-code` 每个 key 一行），
-// 所以加 key 的流程不变。仅 bun 下可用（bun:sqlite）；node 下静默跳过，只用 config.json 的 fallbackApiKeys。
-// 额度耗尽的 key 在 KEY_EXHAUSTED_TTL_MS 内不再尝试，避免每个请求都先撞一遍已耗尽的 key。
+// ── Multi-key pool: add keys from the OMP credential store to the rotation. ─────────────────
+// The client (OMP) sends only one bearer token. The key pool comes from OMP's credential store (`/login command-code`, one key per line),
+// so the process for adding keys is unchanged. Available only under Bun (bun:sqlite); under Node, silently skip the store and use only fallbackApiKeys from config.json.
+// Do not retry keys with exhausted quota for KEY_EXHAUSTED_TTL_MS, so requests do not keep trying depleted keys first.
 const KEY_POOL_DB = process.env.CC_KEY_POOL_DB || resolve(process.env.HOME || '', '.omp/agent/agent.db');
 const KEY_POOL_PROVIDER = process.env.CC_KEY_POOL_PROVIDER || 'command-code';
 const KEY_EXHAUSTED_TTL_MS = 30 * 60 * 1000; // ponytail: fixed TTL; credits may refill earlier, we retry after 30min
@@ -1661,11 +1661,11 @@ function poolKeys() {
   return keys;
 }
 
-// ── 用量感知选 key：最先过期的额度先用（EDF）──────────────
-// 订阅额度账期末清零不结转，购买额度永不过期；5h/周窗口只限速、不清零余额。
-// 所以最省 = 在当前可用（窗口没超、还有余额）的账号里，先烧账期最早结束的那个；
-// 只剩购买额度的排最后。同一账号会一直排第一直到用完，prompt cache 不会来回跳。
-// 额度信息后台刷新（不阻塞请求）；未知的 key 保持原顺序，排在可用之后、不可用之前。
+// ── Quota-aware key selection: use the earliest-expiring quota first (EDF).──────────────
+// Subscription quota resets at the end of each billing period with no rollover; purchased quota never expires. The 5h/weekly windows only limit the rate and do not reset balances.
+// To minimize waste, use the account whose billing period ends first among those still usable (within window limits and with quota remaining).
+// Accounts with only purchased quota go last. The same account stays first until its quota runs out, so the prompt cache does not keep switching.
+// Refresh quota information in the background without blocking requests. Keys with unknown quota retain their original order, after usable keys and before unusable ones.
 const QUOTA_TTL_MS = 60_000;
 const quota = new Map(); // key → { usable, expiresAt }
 let quotaAt = 0;
@@ -1712,8 +1712,8 @@ async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCac
   const url = `${CFG.apiBase}/v1/generate`;
   const traceparent = generateTraceparent();
   const sessionId = getSessionId(incomingHeaders, apiKey, promptCacheKey, body);
-  // CLI 的 toWireThreadId：只有合法 UUID 才放进信封，否则整个键省略。
-  // 同时按 CLI 的键顺序重排：config, memory, taste, skills, permissionMode, threadId, mode, params
+  // Match the CLI's toWireThreadId: include threadId in the envelope only if it is a valid UUID; otherwise omit the key entirely.
+  // Also match the CLI's key order: config, memory, taste, skills, permissionMode, threadId, mode, params
   if (isWireUuid(sessionId)) {
     const ordered = {};
     for (const k of ['config', 'memory', 'taste', 'skills', 'permissionMode']) ordered[k] = body[k];
@@ -1722,7 +1722,7 @@ async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCac
     body = ordered;
   }
 
-  // 与 CLI 的 buildCommandAuthHeaders 对齐：没有 x-co-flag；User-Agent 固定 "cli"
+  // Match the CLI's buildCommandAuthHeaders: no x-co-flag, and User-Agent is always "cli".
   const headers = {
     'Content-Type': 'application/json',
     'User-Agent': 'cli',
@@ -1750,7 +1750,7 @@ async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCac
   return response;
 }
 
-// ── 路由 ────────────────────────────────────────────
+// ── Routing ────────────────────────────────────────────
 
 async function handleChatCompletions(req, res) {
   let openaiReq;
@@ -1786,28 +1786,28 @@ async function handleChatCompletions(req, res) {
   log('info', 'chat request', { key: apiKey.slice(0, 9), model, stream, session: req.headers['x-session-id'] });
   const created = nowUnix();
 
-  // 构建 CC 请求体
+  // Build the CC request body.
   const ccBody = buildCcRequest(openaiReq);
-  // issue #20：ccBody 建好后，openaiReq 这棵 20MB 级对象树只剩 prompt_cache_key 还被用到。
-  // 先取出该值再断开引用，让这一份副本可以更早被 GC 回收（原来是整段请求期间一直活着）。
+  // Issue #20: once ccBody is built, prompt_cache_key is the only part of the roughly 20 MB openaiReq object tree still in use.
+  // Extract that value, then drop the reference so GC can reclaim this copy sooner. Previously, it stayed alive for the entire request.
   const promptCacheKey = openaiReq.prompt_cache_key;
   openaiReq = null;
 
-  // AbortController 用于客户端断连时真正打断 CC 上游（pi-commandcode-provider 模式）
-  // 每次尝试都换一个新的（已 abort 的 signal 不可复用）
+  // Use AbortController to actually cancel the CC upstream request when the client disconnects (pi-commandcode-provider mode).
+  // Create a new controller for each attempt; an aborted signal cannot be reused.
   let abortController = new AbortController();
   let aborted = false;
-  // 提前初始化，断连回调/超时 catch 安全引用（避免块级作用域 ReferenceError）
+  // Initialize it early so the disconnect callback and timeout catch block can reference it safely without a block-scope ReferenceError.
   const startTime = Date.now();
   let bytesReceived = 0; let lastCcEvent = ''; let keepaliveCount = 0; let fullText = '';
   let reader = null;
   let translator = null;
   let attempt = 0;
-  let upstreamError = null;   // 非流式路径解析出的上游语义错误（error 事件）
-  let delivered = false;      // 本次尝试是否真的把正常响应交付给了下游（用于重试后的日志/计数）
+  let upstreamError = null;   // Upstream semantic error (error event) parsed on the non-streaming path
+  let delivered = false;      // Whether this attempt actually delivered a normal response downstream (for post-retry logging and counts)
 
-  // 发起下一次尝试前，把本次尝试的上游连接收干净并记账。
-  // 只在「下游尚未收到任何字节」时调用 —— 下游没有开始过，重试才是无损的。
+  // Clean up and account for this attempt's upstream connection before starting the next attempt.
+  // Call only if the downstream has not received any bytes. Retries are lossless only before delivery starts.
   const rewindAttempt = async (message, fields) => {
     try { reader?.cancel().catch(() => {}); } catch {}
     try { abortController.abort(); } catch {}
@@ -1823,13 +1823,13 @@ async function handleChatCompletions(req, res) {
     await sleep(UPSTREAM_RETRY_BASE_MS * attempt);
   };
 
-  // 下游断连检测：打断 CC 上游 + 记录日志 —— 必须挂在重试循环**之前**、无条件注册恰好一次。
-  // #50 初版把它放在「attempt === 1 且已拿到上游响应头」的分支里：而第 1 次尝试恰恰可能在
-  // 响应头之前就闪断（这正是重试特性要处理的场景），该分支永远走不到，之后所有尝试便
-  // 再也没有断连监听 —— 客户端已断开仍会继续打上游（白烧额度 / 放大 QPS），还会把
-  // 「对着空气交付」误记成 retry recovered（issue #55）。
-  // 回调读的 abortController 是每次尝试重绑的 let，闭包取到的永远是当前尝试的控制器，
-  // 所以注册一次即可，重试不需要重复挂载。
+  // Detect downstream disconnects: abort the CC upstream and log the disconnect. Register the listener unconditionally, exactly once, **before** the retry loop.
+  // The initial version of #50 registered it only when attempt === 1 and upstream response headers had arrived. But the first attempt can drop
+  // before the headers arrive (the very case retries are meant to handle). That branch is then never reached, leaving all later attempts
+  // without a disconnect listener. Upstream calls continue after the client disconnects (wasting quota and driving up QPS), and
+  // "delivery to nobody" is incorrectly logged as retry recovered (issue #55).
+  // The callback reads abortController, a let binding reassigned on each attempt, so the closure always sees the current attempt's controller.
+  // Register it once; retries do not need to reattach it.
   res.on('close', () => {
     if (res.writableEnded) return; // Normal completion, not a disconnect
     aborted = true;
@@ -1849,7 +1849,7 @@ async function handleChatCompletions(req, res) {
       cachedInputTokens: translator?.cachedInputTokens ?? 0,
     });
     if (!abortController.signal.aborted) {
-      // 断连前抢发 usage=0 终止 chunk，避免下游自行估算 token
+      // Try to send a final usage=0 chunk before disconnecting so the downstream does not estimate token usage itself.
       try {
         res.write(`data: ${JSON.stringify({
           id: completionId,
@@ -1865,24 +1865,24 @@ async function handleChatCompletions(req, res) {
     }
   });
 
-  // 上游闪断重试循环：只在「传输层闪断」且「尚未向下游写出任何字节」时
-  // 才再来一遍；正常路径第一轮即 break。循环体沿用原有缩进、未做重排，只为把 diff 控到最小。
+  // Retry loop for transient upstream disconnects: retry only on a transport-layer disconnect and only if no bytes have been written
+  // downstream. The normal path hits break on the first iteration. Keep the loop body's original indentation and layout to minimize the diff.
   attemptLoop: for (attempt = 1; attempt <= UPSTREAM_RETRY_MAX + 1; attempt++) {
-  // 退避期间客户端断开了：下游已经走了，再打一次上游只是白烧额度
+  // The client disconnected during backoff. With the downstream gone, another upstream call would just waste quota.
   if (attempt > 1 && aborted) {
     log('info', 'Upstream retry abandoned (client disconnected during backoff)', {
       path: '/v1/chat/completions', model, attempt, elapsedMs: Date.now() - startTime,
     });
     return;
   }
-  // 每次尝试开始：重置本次请求的状态（上一次可能已被中断 / 半途失败）
+  // At the start of each attempt, reset the request state (the previous attempt may have been interrupted or failed midway).
   abortController = new AbortController();
   bytesReceived = 0; lastCcEvent = ''; keepaliveCount = 0; fullText = '';
   reader = null; translator = null; upstreamError = null; delivered = false;
 
   try {
-    // 转发到 CC API（传入客户端 headers，用于提取 session ID）；fingerprint 初始化在
-    // 轮换 helper 内按候选 key 各自完成；key 被上游 401/402/403 拒绝时自动换下一个
+    // Forward to the CC API, passing client headers to extract the session ID. Initialize the fingerprint
+    // for each candidate key in the rotation helper. Automatically move to the next key if the upstream rejects it with 401/402/403.
     const { resp: ccResponse, key: activeKey } = await forwardWithKeyRotation(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
 
     if (!ccResponse.ok) {
@@ -1899,10 +1899,10 @@ async function handleChatCompletions(req, res) {
     }
 
     if (stream) {
-      // ── 流式响应 ──
+      // ── Streaming response ──
       translator = createSseTranslator(model, completionId, created);
       let buffer = '';
-      let started = false; // 延迟写 200 header，超时/output=0 时返回 JSON 429/502 让 SDK 自动重试
+      let started = false; // Defer sending the 200 headers. On timeout or output=0, return a JSON 429/502 response so the SDK retries automatically.
       const decoder = new TextDecoder();
       reader = ccResponse.body.getReader();
 
@@ -1917,8 +1917,8 @@ async function handleChatCompletions(req, res) {
 
           const chunkText = decoder.decode(value, { stream: true });
           buffer += chunkText;
-          // 仅在新到数据含换行时才切分：buffer 中永不残留 '\n'，故无换行即无完整行。
-          // 避免对增长中的超长单行（大 tool-call / tool_result）反复做全量 split —— O(n²) → O(n)。
+          // Split only if the new data contains a newline: the buffer never retains a '\n', so no newline means no complete line.
+          // Avoid repeatedly splitting the entire buffer as a very long single line grows (a large tool-call or tool_result): O(n²) → O(n).
           let lines = [];
           if (chunkText.indexOf('\n') !== -1) {
             lines = buffer.split('\n');
@@ -1944,7 +1944,7 @@ async function handleChatCompletions(req, res) {
             }
             if (translator.lastCcEvent) lastCcEvent = translator.lastCcEvent;
           }
-          // silent events 期间发 keepalive，防止客户端超时断开
+          // Send keepalives during silent events to prevent the client from timing out and disconnecting.
           if (started && !hadOutput) {
             try { res.write(': keepalive\n\n'); keepaliveCount++; } catch {}
             await waitDrain(res);
@@ -1952,9 +1952,9 @@ async function handleChatCompletions(req, res) {
         }
 
         if (!aborted) {
-          // 成功完成一次请求，重置连续超时计数
+          // Reset the consecutive timeout count after a successful request.
           consecutiveTimeouts = 0;
-          // 处理剩余 buffer
+          // Process the remaining buffer.
           if (buffer.trim()) {
             const events = translator.parseLine(buffer);
             if (events) {
@@ -1969,15 +1969,15 @@ async function handleChatCompletions(req, res) {
               return;
             }
             try { res.write(`data: ${JSON.stringify(translator.upstreamError.body)}\n\n`); } catch {}
-          // 上游没有正常走完 finish（无 finish 事件 / provider 报连接失败）：
-          // 不能补一个 finish_reason 就 [DONE] —— 那等于把截断谎报成完整回答。
-          // 对齐 CLI：这一族一律按可重试的 502 处理。
-          // 必须排在零输出判定之前 —— 上游压根没发 finish 时，「no finish event」才是根因，
-          // 零输出只是它的表象（此时按 429 报会掩盖真实原因）。
+          // The upstream did not finish normally (no finish event or the provider reported a connection failure):
+          // Do not invent a finish_reason and send [DONE]. That would misreport a truncated response as complete.
+          // Match the CLI: treat all such cases as retryable 502 errors.
+          // Check this before checking for zero output. If the upstream never sent finish, "no finish event" is the root cause.
+          // Zero output is just a symptom, and reporting 429 would mask the real cause.
           } else if (translator.incompleteDetail()) {
             const detail = translator.incompleteDetail();
-            // 对端 FIN（干净收尾、没有 finish 事件）与 RST 是同一类闪断：既然还没向下游吐过
-            // 字节，就先内部重试，而不是直接把 502 交给下游去自行重发整个上下文。
+            // A peer FIN (clean close without a finish event) is the same kind of transient disconnect as an RST. If no bytes have been sent
+            // downstream, retry internally first rather than returning 502 and making the downstream resend the entire context.
             if (!started && !aborted && attempt <= UPSTREAM_RETRY_MAX) {
               await rewindAttempt('Upstream stream ended incomplete before first byte - retrying', { reason: detail });
               continue attemptLoop;
@@ -1987,7 +1987,7 @@ async function handleChatCompletions(req, res) {
             try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
             if (!started) { sendJSON(res, err.status, err.body); return; }
             try { res.write(`data: ${JSON.stringify(err.body)}\n\n`); } catch {}
-          // 输出 token 为 0 时记为错误，避免下游异常计费
+          // Treat zero output tokens as an error to prevent incorrect downstream billing.
           } else if (translator.outputTokens === 0) {
             try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
             if (!started) {
@@ -2011,8 +2011,8 @@ async function handleChatCompletions(req, res) {
         }
       } catch (e) {
         if (aborted) {
-          // 客户端已断连，只清理（close handler 已调用 abortController.abort()）
-          // cancel() 返回 promise：不接住的话，连接已被对端掐断时会抛 UnhandledPromiseRejection
+          // The client has disconnected. Only clean up (the close handler already called abortController.abort()).
+          // cancel() returns a promise. If its rejection is not handled, a connection already closed by the peer can cause an UnhandledPromiseRejection.
           try { reader.cancel().catch(() => {}); } catch {}
         } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
           log('warn', 'Stream idle timeout', {
@@ -2029,7 +2029,7 @@ async function handleChatCompletions(req, res) {
             cachedInputTokens: translator.cachedInputTokens,
           });
           try { reader.cancel().catch(() => {}); } catch {}
-          try { abortController.abort(); } catch {} // 打断 CC 上游，避免浪费 token
+          try { abortController.abort(); } catch {} // Abort the CC upstream to avoid wasting tokens.
           consecutiveTimeouts++;
           const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
             ? 'Response timeout - try reducing context length (summarize earlier messages)'
@@ -2039,24 +2039,24 @@ async function handleChatCompletions(req, res) {
             return;
           }
           if (!res.writableEnded) {
-            // 必须 end() 而不是 destroy()：res.write 是异步的，紧接着 destroy 会把尚未
-            // 刷出的缓冲丢掉并发 RST。反向代理看到上游连接被重置，要么回 502，要么让
-            // 客户端看到 connection error —— 这正是"吐字慢 + 间歇性 502"的成因之一。
-            // end() 会把错误事件正常送进 SSE 流再发 FIN，客户端 SDK 能按可重试错误处理。
-            // 下游若已僵死（不读也不断），由 CLIENT_DRAIN_TIMEOUT_MS 那条路径负责兜底。
+            // Use end(), not destroy(): res.write is asynchronous, and calling destroy immediately afterward discards any unflushed
+            // data and sends an RST. When the reverse proxy sees the upstream connection reset, it either returns 502 or lets
+            // the client see a connection error. This is one cause of "slow streaming + intermittent 502s".
+            // end() sends the error event through the SSE stream before sending FIN, so the client SDK can treat it as retryable.
+            // If the downstream has stalled (neither reading nor disconnecting), the CLIENT_DRAIN_TIMEOUT_MS path handles it.
             try { res.end(`data: ${JSON.stringify({ error: { message: timeoutMsg, type: 'rate_limit_error' }, retry_after: 5 })}\n\n`); } catch {}
           }
-        // 已经解析出上游语义错误（429/503 等）时不重试：那是有意传下来的信号，重试会把它吞掉
+        // Do not retry once an upstream semantic error (429/503, etc.) has been parsed: it was passed down intentionally, and retrying would swallow it.
         } else if (!started && !aborted && !translator?.upstreamError
                    && attempt <= UPSTREAM_RETRY_MAX && isRetryableUpstreamError(e)) {
-          // 传输层闪断且尚未向下游写过任何字节 → 代理内部静默重试（下游全程无感）
+          // Transient transport disconnect before any bytes have been written downstream -> retry silently inside the proxy, with no visible effect downstream.
           await rewindAttempt('Upstream stream terminated before first byte - retrying', {
             message: e.message,
             cause: e.cause?.code || e.cause?.message || '(none)',
           });
           continue attemptLoop;
         } else {
-          // 传输层错误不要覆盖已经解析到的语义错误：把「上游容量不足」说成「代理挂了」是误导
+          // Do not let a transport error override a parsed semantic error: reporting "insufficient upstream capacity" as "proxy down" is misleading.
           if (translator?.upstreamError && !started) {
             log('warn', 'Upstream terminated after a parsed semantic error', { message: e.message });
             try { abortController.abort(); } catch {}
@@ -2064,7 +2064,7 @@ async function handleChatCompletions(req, res) {
             return;
           }
           log('error', 'Stream error', { message: e.message });
-          try { abortController.abort(); } catch {} // 打断 CC 上游
+          try { abortController.abort(); } catch {} // Abort the upstream CC request.
           if (!started) {
             sendJSON(res, 502, { error: { message: `Upstream error: ${e.message}`, type: 'proxy_error', input_tokens: 0 }, retry_after: 10 });
             return;
@@ -2079,7 +2079,7 @@ async function handleChatCompletions(req, res) {
 
       if (!res.writableEnded) res.end();
     } else {
-      // ── 非流式响应（缓冲完整 NDJSON）──
+      // ── Non-streaming response (buffer the full NDJSON).──
       let reasoningContent = '';
       let finishReason = 'stop';
       let sawFinish = false;
@@ -2131,10 +2131,10 @@ async function handleChatCompletions(req, res) {
                   mappedTo: upstreamError.status,
                 });
                 break;
-              // 无内容的事件：与流式翻译器的静默列表保持一致。
-              // text-start / start / start-step / reasoning-start 原先只在流式路径被识别，
-              // 非流式路径会掉进 default 打成 'Unknown CC event type' —— 上游每个响应都会发，
-              // 于是线上刷屏。它们本身不携带内容（内容在 text-delta），纯粹是噪音。
+              // Events with no content: keep this list in sync with the streaming translator's ignore list.
+              // text-start / start / start-step / reasoning-start were previously recognized only on the streaming path.
+              // On the non-streaming path, they fell through to default and logged 'Unknown CC event type'. The upstream sends them in every response,
+              // so they flooded production logs. They carry no content of their own (content is in text-delta) and are just noise.
               case 'text-start': case 'text-end': case 'start': case 'start-step':
               case 'reasoning-start': case 'reasoning-end':
               case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
@@ -2150,8 +2150,8 @@ async function handleChatCompletions(req, res) {
       };
 
       const idle = createIdleWatchdog(NONSTREAM_IDLE_TIMEOUT_MS);
-      // 读循环抛错（闪断）时也必须释放看门狗：否则每次失败尝试都会留下一个 armed 的定时器，
-      // 重试期间累积（流式路径的 finally 已覆盖同一件事）
+      // Disarm the watchdog even if the read loop throws (transient disconnect); otherwise each failed attempt leaves an armed timer behind,
+      // and those timers pile up during retries (the streaming path's finally block already handles this).
       try {
         while (true) {
           const result = await Promise.race([reader.read(), idle.arm()]);
@@ -2160,7 +2160,7 @@ async function handleChatCompletions(req, res) {
           bytesReceived += value.length;
           const chunkText = decoder.decode(value, { stream: true });
           buf += chunkText;
-          // 无换行则不可能产生完整行，跳过全量 split（见 handleChatCompletions 流式段同处说明）
+          // No newline means no complete line, so skip the full split (see the corresponding comment in the streaming section of handleChatCompletions).
           if (chunkText.indexOf('\n') !== -1) processLines();
         }
       } finally {
@@ -2173,10 +2173,10 @@ async function handleChatCompletions(req, res) {
         return;
       }
 
-      // 上游没有正常走完 finish —— 对齐 CLI 按可重试 502 处理，不谎报成功
+      // The upstream did not reach finish normally. Match the CLI: treat this as a retryable 502 instead of reporting success.
       const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
       if (incomplete) {
-        // 尚未向下游写过任何字节（非流式此时 headers 还没发）→ 与传输层闪断同等对待，先重试
+        // No bytes have been written downstream yet (headers have not been sent on the non-streaming path) -> treat it like a transient transport disconnect and retry first.
         if (!aborted && !upstreamError && attempt <= UPSTREAM_RETRY_MAX) {
           await rewindAttempt('Upstream stream ended incomplete before first byte - retrying', { reason: incomplete });
           continue attemptLoop;
@@ -2188,7 +2188,7 @@ async function handleChatCompletions(req, res) {
         return;
       }
 
-      // 输出 token 为 0 时记为错误，避免下游异常计费
+      // Record zero output tokens as an error to prevent incorrect downstream billing.
       if ((usage?.outputTokens ?? 0) === 0) {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
         sendJSON(res, 429, { error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 });
@@ -2223,15 +2223,15 @@ async function handleChatCompletions(req, res) {
       });
       delivered = true;
     }
-    // 只有本次尝试真的交付了正常响应才算「重试救回来了」；
-    // 已向下游报错的尝试（502/429）不能记成 recovered
+    // Count the retry as recovered only if this attempt actually delivered a valid response.
+    // An attempt that sent an error downstream (502/429) must not be counted as recovered.
     if (attempt > 1 && delivered) {
       upstreamRetryStats.recovered++;
       log('info', 'Upstream retry recovered', {
         path: '/v1/chat/completions', model, attempt, elapsedMs: Date.now() - startTime,
       });
     }
-    break attemptLoop;   // 本次尝试已完整处理（成功或已按语义返回错误）
+    break attemptLoop;   // This attempt has been fully handled, either successfully or by returning the appropriate semantic error.
   } catch (e) {
     if (abortController.signal.aborted) {
       log('warn', 'Request cancelled (client disconnected before CC response)', {
@@ -2239,7 +2239,7 @@ async function handleChatCompletions(req, res) {
         model,
         completionId,
       });
-      return; // 下游已断连：不再重试（res 已关闭）
+      return; // The downstream client disconnected: do not retry (res is closed).
     } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
       log('warn', 'Stream idle timeout', {
         path: '/v1/chat/completions',
@@ -2253,25 +2253,25 @@ async function handleChatCompletions(req, res) {
         partialLen: fullText ? fullText.length : 0,
       });
       try { reader?.cancel().catch(() => {}); } catch {}
-      try { abortController.abort(); } catch {} // 打断 CC 上游
+      try { abortController.abort(); } catch {} // Abort the upstream CC request.
       consecutiveTimeouts++;
       const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
         ? 'Response timeout - try reducing context length (summarize earlier messages)'
         : 'Response timeout - request timed out';
       res.setHeader('Retry-After', '5');
       sendJSON(res, 429, { error: { message: timeoutMsg, type: 'rate_limit_error', input_tokens: 0 }, retry_after: 5 });
-      return; // 超时已按语义回给下游（由下游决定是否重试），本代理不重试
-    // 已解析出上游语义错误（429/503 等）时不重试：那是有意传下来的信号，重试会把它吞掉
+      return; // The timeout has already been reported as such downstream. The downstream client decides whether to retry; the proxy does not.
+    // Do not retry once an upstream semantic error (429/503, etc.) has been parsed: it was passed down intentionally, and retrying would swallow it.
     } else if (!res.headersSent && !aborted && !upstreamError && !translator?.upstreamError
                && attempt <= UPSTREAM_RETRY_MAX && isRetryableUpstreamError(e)) {
-      // 传输层闪断且尚未向下游写出任何字节 → 代理内部静默重试（下游全程无感）
+      // Transient transport disconnect before any bytes have been written downstream -> retry silently inside the proxy, with no visible effect downstream.
       await rewindAttempt('Upstream error before first byte - retrying', {
         message: e.message,
         cause: e.cause?.code || e.cause?.message || '(none)',
       });
       continue attemptLoop;
     } else {
-      // 传输层错误不要覆盖已经解析到的语义错误：把「上游容量不足」说成「代理挂了」是误导
+      // Do not let a transport error override a parsed semantic error: reporting "insufficient upstream capacity" as "proxy down" is misleading.
       const semantic = upstreamError || translator?.upstreamError;
       if (semantic && !res.headersSent) {
         log('warn', 'Upstream terminated after a parsed semantic error', { message: e.message });
@@ -2280,7 +2280,7 @@ async function handleChatCompletions(req, res) {
         return;
       }
       log('error', 'Upstream error', { message: e.message });
-      try { abortController.abort(); } catch {} // 打断 CC 上游
+      try { abortController.abort(); } catch {} // Abort the upstream CC request.
       sendJSON(res, 502, { error: { message: `Upstream error: ${e.message}`, type: 'proxy_error', input_tokens: 0 }, retry_after: 10 });
       return;
     }
@@ -2288,42 +2288,42 @@ async function handleChatCompletions(req, res) {
   }   // ← end of attemptLoop
 }
 
-// ── Anthropic /v1/messages 协议转换 ─────────────────
+// ── Anthropic /v1/messages protocol translation. ─────────────────
 
 function mapAnthropicStopReason(finishReason) {
   switch (finishReason) {
     case 'tool_calls': return 'tool_use';
     case 'length': return 'max_tokens';
     case 'stop': return 'end_turn';
-    // Anthropic 的原生枚举，必须原样透出：它表示「这一轮被暂停，后面还有内容」。
-    // 折成 end_turn 会让下游把半截回答当成写完了（CLI 是靠自动续写把它吸收掉的，
-    // 代理不自动续写，就必须如实上报，不能吞掉）。
+    // Pass Anthropic's native enum value through unchanged: it means "this turn is paused, and more content is coming."
+    // Mapping it to end_turn would make the downstream client treat a partial answer as complete (the CLI handles this by automatically continuing,
+    // but the proxy does not, so it must pass the signal through rather than swallow it).
     case 'pause_turn': return 'pause_turn';
     case 'refusal': return 'refusal';
     default: return 'end_turn';
   }
 }
 
-// OpenAI 的 finish_reason 只有 stop | length | tool_calls | content_filter | function_call。
-// pause_turn 没有对应值：折成 'stop' 是谎报完成（正是要修的问题），
-// 折成 'length' 至少如实表达了「输出不完整」，下游的截断处理会做对的事。
+// OpenAI's finish_reason only supports stop | length | tool_calls | content_filter | function_call.
+// pause_turn has no equivalent: mapping it to 'stop' falsely reports completion (the very issue being fixed).
+// Mapping it to 'length' at least conveys that the output is incomplete, so downstream truncation handling works as intended.
 const OPENAI_FINISH_REASONS = new Set(['stop', 'length', 'tool_calls', 'content_filter', 'function_call']);
 
-// 内部规范化取值 → 可透出的 OpenAI finish_reason。必须**全函数**：任何非标准值
-// 原样写进 SSE / JSON body，严格客户端（GrokZen 的 FinishReason 是无兜底的枚举）
-// 会把整条流判成反序列化失败，丢的是已经流出去的回答。
+// Map normalized internal values to OpenAI finish_reason values safe to expose. This must be a **total function**: if any nonstandard value
+// is written as-is to an SSE / JSON body, strict clients (GrokZen's FinishReason is an enum with no fallback)
+// will reject the entire stream as a deserialization failure and discard the answer that has already been streamed.
 //
-// 三种未知值，两种待遇：
-//   · upstream_error —— 上游连接失败族，保留原值：流尾 incompleteDetail() /
-//     incompleteUpstreamDetail() 按可重试 502 上报（语义不动）。
-//   · 其余不认识的值（实测 'other'）—— 上游**确实发过** finish，只是原因不在标准
-//     词汇表里：AI SDK 把不认识的 finish_reason 归成 other，而「一个完成信号都没
-//     收到」在同一实现里归成 error，两者不是一回事。本代理另外两条协议面本来也
-//     就是这么判的（/v1/messages 的 mapAnthropicStopReason 默认 end_turn、
-//     /v1/responses 在 3152 行只拦 no finish / upstream_error，其余走
-//     response.completed），这里对齐成 stop；以前 chat 路径把它折成可重试 502 并
-//     写 response was truncated，既把「完成了但原因不认识」说成「没完成」，又白丢
-//     一轮回答（provider 若稳定返回 other 会重试到上限后整轮失败）。
+// Three unknown values, handled two ways:
+//   - upstream_error: the upstream connection failure family. Preserve the value: at the end of the stream, incompleteDetail() /
+//     incompleteUpstreamDetail() report it as a retryable 502, preserving its semantics.
+//   - All other unrecognized values ('other' in testing): the upstream **did send** finish, but the reason is outside the standard
+//     vocabulary. The AI SDK maps unrecognized finish_reason values to other, whereas "no completion signal received"
+//     is classified as error in the same implementation. These are distinct cases. The proxy's other two protocol endpoints already
+//     make this distinction (mapAnthropicStopReason in /v1/messages defaults to end_turn, and
+//     /v1/responses at line 3152 rejects only no finish / upstream_error; everything else goes through
+//     response.completed). Map these values to stop here for consistency. The chat path previously mapped them to a retryable 502 and
+//     wrote response was truncated, misreporting "completed with an unknown reason" as "incomplete" and needlessly discarding
+//     an entire answer (if the provider consistently returns other, the turn fails once the retry limit is reached).
 function toOpenAIFinishReason(finishReason) {
   if (finishReason === 'pause_turn') return 'length';
   if (finishReason === 'upstream_error') return finishReason;
@@ -2366,11 +2366,11 @@ function buildAnthropicResponse(model, fullText, toolCalls, finishReason, usage,
     stop_sequence: null,
     usage: (() => {
       normalizeUsage(usage || {});
-      // CC 未回报 usage 时按内容长度估算输出 token，避免客户端展示/记账为 0
+      // If CC doesn't report usage, estimate output tokens from content length so the client doesn't display or record 0.
       const estOut = Math.max(1,
         Math.ceil(((fullText || '').length + (thinkingText || '').length) / 4) + (toolCalls ? toolCalls.length * 20 : 0));
       return {
-        // input_tokens 只计非缓存部分（Anthropic 语义），与 cache_* 相加才等于总输入
+        // input_tokens counts only uncached input (Anthropic semantics). Add cache_* to get total input.
         input_tokens: anthropicInputTokens(usage),
         output_tokens: usage?.outputTokens || estOut,
         cache_creation_input_tokens: usage?.inputTokenDetails?.cacheWriteTokens ?? 0,
@@ -2388,7 +2388,7 @@ function convertAnthropicToOpenAI(anthropicReq) {
     if (typeof anthropicReq.system === 'string') {
       systemPrompt = anthropicReq.system;
     } else if (Array.isArray(anthropicReq.system)) {
-      // 保留 cache_control：buildCcRequest 需要块数组才能把断点下发（CLI 的 params.system 就是块数组）
+      // Preserve cache_control: buildCcRequest needs a block array to pass along cache breakpoints (the CLI's params.system is a block array).
       systemBlocks = anthropicReq.system
         .filter(b => b && b.type === 'text')
         .map(b => {
@@ -2412,8 +2412,8 @@ function convertAnthropicToOpenAI(anthropicReq) {
   for (const msg of messages) {
     if (msg.role === 'assistant') {
       let textContent = '';
-      // Anthropic 的 thinking block 承载思考内容，需转成 reasoning_content
-      // 交给 buildCcRequest 回传，否则 CC 会因缺少 reasoning 而拒绝
+      // Anthropic thinking blocks carry reasoning and must be converted to reasoning_content
+      // for buildCcRequest to send back; otherwise CC rejects the request because reasoning is missing.
       let thinkingContent = '';
       const textParts = [];
       let textHasCache = false;
@@ -2445,7 +2445,7 @@ function convertAnthropicToOpenAI(anthropicReq) {
       openaiMessages.push(assistantMsg);
     } else if (msg.role === 'user') {
       let textContent = '';
-      // parts 保持原始顺序（text / image_url），与 CLI 的 toWireMessages 一致
+      // Keep parts in their original order (text / image_url), matching the CLI's toWireMessages.
       const parts = [];
       let textHasCache = false;
       const toolResults = [];
@@ -2459,7 +2459,7 @@ function convertAnthropicToOpenAI(anthropicReq) {
             if (block.cache_control) { part.cache_control = block.cache_control; textHasCache = true; }
             parts.push(part);
           } else if (block.type === 'image') {
-            // Anthropic 图片块：{ type:'image', source:{ type:'base64', media_type, data } } 或 source.url
+            // Anthropic image blocks: { type:'image', source:{ type:'base64', media_type, data } } or source.url
             const s = block.source || {};
             const url = s.type === 'base64' && s.data
               ? `data:${s.media_type || 'image/png'};base64,${s.data}`
@@ -2471,23 +2471,23 @@ function convertAnthropicToOpenAI(anthropicReq) {
         }
       }
       if (textContent) {
-        // 暂存，tool_result 优先入队：OpenAI 语义要求 tool 消息紧跟 assistant 的
-        // tool_calls，同一条 user 消息里的文本要排在 tool 结果之后
+        // Buffer the text and enqueue tool_result first: OpenAI requires tool messages to immediately follow the assistant's
+        // tool_calls, so text from the same user message must come after the tool results.
       }
       for (const tr of toolResults) {
         const toolContent = typeof tr.content === 'string' ? tr.content
           : Array.isArray(tr.content) ? tr.content.map(c => c.text || '').join('\n')
           : String(tr.content || '');
-        // OpenAI 语义里 tool 消息的 name 是可选的；会话恢复等场景下 tool_use_id 可能
-        // 找不到对应 assistant tool_use（历史被客户端裁剪），此时不硬塞空 name，
-        // 避免 CC 上游报 "Tool result is missing"（issue #15）
+        // In OpenAI semantics, name is optional on tool messages. When resuming a session, for example, tool_use_id may
+        // have no matching assistant tool_use (the client trimmed the history). Don't force an empty name,
+        // so upstream CC doesn't report "Tool result is missing" (issue #15).
         const toolMsg = { role: 'tool', tool_call_id: tr.tool_use_id, content: toolContent };
         if (toolNameFromId[tr.tool_use_id]) toolMsg.name = toolNameFromId[tr.tool_use_id];
         openaiMessages.push(toolMsg);
       }
       if (parts.length || textContent) {
-        // 单块纯文本仍用字符串（线格不变）；多块 / 带断点 / 含图片时用块数组（CLI 的形态）。
-        // 注意：content 为字符串时 parts 为空，必须用 textContent 判空（否则整条消息会丢）
+        // Keep a single plain-text block as a string (wire format unchanged). Use a block array for multiple blocks, cache breakpoints, or images (matching the CLI).
+        // Note: When content is a string, parts is empty. Check textContent for emptiness or the entire message will be dropped.
         const singleText = parts.length <= 1 && (parts.length === 0 || parts[0].type === 'text') && !textHasCache;
         openaiMessages.push({ role: 'user', content: singleText ? textContent : parts });
       }
@@ -2534,11 +2534,11 @@ function convertAnthropicToOpenAI(anthropicReq) {
   if (anthropicReq.stop_sequences) openaiReq.stop = anthropicReq.stop_sequences;
   if (anthropicReq.metadata?.user_id) openaiReq.user = anthropicReq.metadata.user_id;
 
-  // 7. Anthropic thinking → reasoning_effort（LiteLLM 标准映射）
+  // 7. Anthropic thinking → reasoning_effort (standard LiteLLM mapping)
   if (anthropicReq.thinking) {
     const t = anthropicReq.thinking;
     if (t.type === 'disabled' || t.type === 'none') {
-      // 不发送 reasoning_effort
+      // Do not send reasoning_effort.
     } else if (t.type === 'adaptive') {
       openaiReq.reasoning_effort = t.effort ?? 'medium';
     } else if (t.budget_tokens !== undefined) {
@@ -2565,12 +2565,12 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
   let outputTokens = 0;
   let cachedInputTokens = 0;
   let cacheWriteTokens = 0;
-  let noCacheTokens = -1;   // -1 = 上游未提供该字段，改用减法兜底
+  let noCacheTokens = -1;   // -1 = upstream did not provide this field; fall back to subtraction.
   let stopReason = null;
-  // 归一化后的 finishReason（mapAnthropicStopReason 之前的值），用于判定「是否正常结束」
+  // Normalized finishReason (before mapAnthropicStopReason), used to determine whether the stream ended normally.
   let finishNorm = null;
-  // 是否见过终态 finish 事件。CLI 用同一个标志判定流是否被截断 —— 它只认 'finish'，
-  // 'finish-step' 不在 CLI 的事件集里，故这里同样只认 'finish'。
+  // Whether a terminal finish event was seen. The CLI uses the same flag to detect truncation and only recognizes 'finish'.
+  // 'finish-step' is not in the CLI's event set, so only 'finish' is recognized here too.
   let sawFinish = false;
   let hasError = false;
   let currentThinkingText = ''; // accumulated thinking text for the open block
@@ -2642,7 +2642,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
       ctx.bytesReceived += value.length;
       const chunkText = decoder.decode(value, { stream: true });
       buffer += chunkText;
-      // 同 handleChatCompletions：无换行即无完整行，跳过全量 split
+      // As in handleChatCompletions: no newline means no complete line, so skip splitting the entire buffer.
       let lines = [];
       if (chunkText.indexOf('\n') !== -1) {
         lines = buffer.split('\n');
@@ -2702,10 +2702,10 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
 
           case 'finish-step':
           case 'finish': {
-            // 上游的 finishReason 是 'tool-calls'（连字符），必须先过 mapFinishReason 规范化成
-            // 'tool_calls'，否则会掉进 mapAnthropicStopReason 的 default 变成 end_turn。
-            // 真机实测踩到过：工具调用成功但 stop_reason 报 end_turn。
-            sawFinish = true;   // finish-step 与 finish 都算完成信号
+            // The upstream finishReason is 'tool-calls' (with a hyphen). Run it through mapFinishReason first to normalize it to
+            // 'tool_calls'; otherwise mapAnthropicStopReason falls through to default and returns end_turn.
+            // Observed in live testing: the tool call succeeded, but stop_reason was end_turn.
+            sawFinish = true;   // Both finish-step and finish count as completion signals.
             if (event.finishReason) {
               finishNorm = mapFinishReason(event.finishReason);
               stopReason = mapAnthropicStopReason(finishNorm);
@@ -2724,8 +2724,8 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
               ctx.outputTokens = outputTokens;
               ctx.cachedInputTokens = cachedInputTokens;
             }
-            // 上游未回报 usage 时保留本地按 delta 计数的估算值——清零会把有内容的
-            // 响应误判成零输出（触发 429）。未知字段保持原值即可。
+            // If upstream doesn't report usage, keep the local estimate based on deltas. Resetting it to zero would misclassify a nonempty
+            // response as zero output (triggering a 429). Leave unknown fields unchanged.
             break;
           }
 
@@ -2747,9 +2747,9 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
       }
     }
 
-    // 无论上游是否回报 usage，都把本地计数同步进 ctx（零输出判定与超时日志依赖它）。
-    // 注意：ctx.inputTokens 保存的是上游原始总数，仅供日志排查；
-    // message_delta 的 input_tokens 走 anthropicInputTokens / noCacheTokens 换算，不读它。
+    // Copy local counts into ctx whether or not upstream reports usage (zero-output detection and timeout logging depend on them).
+    // Note: ctx.inputTokens holds the raw upstream total for troubleshooting only.
+    // The input_tokens in message_delta is derived from anthropicInputTokens / noCacheTokens instead of reading ctx.inputTokens.
     ctx.inputTokens = inputTokens;
     ctx.outputTokens = outputTokens;
     ctx.cachedInputTokens = cachedInputTokens;
@@ -2760,14 +2760,14 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
       const closeBlock = closeTextBlock();
       if (closeBlock) yield closeBlock;
 
-      // 上游没有正常走完 finish（无 finish 事件 / provider 报连接失败）：
-      // 绝不能补一个 end_turn 就 message_stop —— 那等于把截断谎报成完整回答。
-      // 对齐 CLI：这一族一律按可重试错误处理。
+      // If the upstream stream doesn't finish normally (no finish event or the provider reports a connection failure):
+      // Never synthesize end_turn and then emit message_stop. That would misreport a truncated response as complete.
+      // Match the CLI: treat all such failures as retryable errors.
       const incomplete = incompleteUpstreamDetail(sawFinish, finishNorm);
       if (incomplete) {
         log('warn', 'Upstream stream incomplete', { path: '/v1/messages', reason: incomplete });
         yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: incompleteUpstreamError(incomplete).body.error })}\n\n`;
-      // 输出 token 为 0 时记为错误，避免下游异常计费
+      // Treat zero output tokens as an error to prevent incorrect downstream billing.
       } else if (outputTokens === 0) {
         yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Empty response from upstream (zero output tokens)' }, retry_after: 10 })}\n\n`;
       } else {
@@ -2778,7 +2778,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
             output_tokens: outputTokens,
             cache_read_input_tokens: cachedInputTokens,
             cache_creation_input_tokens: cacheWriteTokens || 0,
-            // 只计非缓存部分；否则下游把 input 与 cache_read 相加会得到约两倍（issue #25）
+            // Count only uncached input; otherwise downstream gets roughly twice the total when it adds input and cache_read (issue #25).
             input_tokens: noCacheTokens >= 0
               ? noCacheTokens
               : Math.max(0, inputTokens - cachedInputTokens - (cacheWriteTokens || 0)),
@@ -2789,7 +2789,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
       }
     }
   } finally {
-    // 确保流中断时通知上游
+    // Ensure upstream is notified when the stream is interrupted.
     idle.dispose();
     try { reader.cancel().catch(() => {}); } catch {}
   }
@@ -2831,14 +2831,14 @@ async function handleMessages(req, res) {
   // Convert Anthropic → OpenAI → CC
   let openaiReq = convertAnthropicToOpenAI(anthropicReq);
   const ccBody = buildCcRequest(openaiReq);
-  // issue #20：ccBody 已建好，原始请求树（anthropicReq）与中间树（openaiReq）都不再被引用，
-  // 显式断开以便尽早回收 —— 否则它们会和 ccBody 一起活到整段请求结束。
+  // issue #20: Once ccBody is built, neither the original request tree (anthropicReq) nor the intermediate tree (openaiReq) is needed.
+  // Clear the references explicitly so both trees can be collected early; otherwise they stay alive with ccBody until the request ends.
   openaiReq = null;
   anthropicReq = null;
 
   const abortController = new AbortController();
   let aborted = false;
-  // 提前初始化，断连回调/超时 catch 安全引用（避免块级作用域 ReferenceError）
+  // Initialize early so the disconnect callback and timeout catch block can reference it safely (avoiding a block-scope ReferenceError).
   const startTime = Date.now();
   let messageId = '';
   let reader = null;
@@ -2855,12 +2855,12 @@ async function handleMessages(req, res) {
       return;
     }
 
-    // 下游断连检测：打断 CC 上游 + 记录日志
+    // On downstream disconnect, abort the upstream CC request and log the disconnect.
     res.on('close', () => {
       if (res.writableEnded) return; // Normal completion, not a disconnect
       aborted = true;
       if (!abortController.signal.aborted) {
-        // 断连前抢发 usage=0 终止事件，避免下游自行估算 token
+        // Send a usage=0 terminal event before disconnecting so downstream clients don't estimate token usage themselves.
         try {
           res.write(`event: message_delta\ndata: ${JSON.stringify({
             type: 'message_delta',
@@ -2881,11 +2881,11 @@ async function handleMessages(req, res) {
     });
 
     if (stream) {
-      // ── 流式 Anthropic SSE ──
-      // 行为与 /v1/chat/completions 对齐：首个上游事件（thinking/text/tool_use）到达即
-      // 发 header——之前扣到 text_delta 才发，推理模型 thinking 阶段客户端收不到任何
-      // 字节，触发下游 60s 首字节超时（context canceled）。message_start 仍缓冲：
-      // 完全无输出时还能回 JSON 429/502 让 SDK 自动重试（同 chat 端点）。
+      // ── Streaming Anthropic SSE ──
+      // Match /v1/chat/completions: as soon as the first upstream event (thinking/text/tool_use) arrives,
+      // send the headers. Previously, we waited for text_delta, so clients received no bytes during a reasoning model's thinking phase,
+      // hitting the downstream 60s time-to-first-byte timeout (context canceled). Keep buffering message_start:
+      // if there's no output at all, we can still return a JSON 429/502 so the SDK retries automatically, just like the chat endpoint.
       let started = false;
       const buf = [];
       const SSE_HEADERS = {
@@ -2904,13 +2904,13 @@ async function handleMessages(req, res) {
         await waitDrain(res);
       };
 
-      // 心跳：等价于 chat 端点的 ': keepalive'——chat 在每轮读到静默事件时发注释行，
-      // Anthropic 翻译器会吞掉 signal 事件，这里改用空闲计时发 ping（Anthropic 标准
-      // 事件，官方 SDK 会忽略），覆盖上游排队/长 thinking 的静默窗口
+      // Heartbeat: equivalent to ': keepalive' on the chat endpoint, which sends a comment line whenever it reads a silent event.
+      // The Anthropic translator drops signal events, so use an idle timer to send a ping (a standard Anthropic
+      // event ignored by official SDKs) during upstream queueing or long thinking phases.
       let lastSentAt = Date.now();
       const heartbeat = setInterval(() => {
-        // 不向已积压的下游继续塞数据：定时器回调是同步的，无法 await waitDrain，
-        // 因此用 writableNeedDrain 直接跳过本轮心跳（背压场景下少发一个 ping 无副作用）
+        // Don't write more data to a backed-up downstream: the timer callback is synchronous and can't await waitDrain,
+        // so check writableNeedDrain and skip this heartbeat. Missing one ping under backpressure has no side effects.
         if (started && !aborted && !res.writableEnded && !res.writableNeedDrain && Date.now() - lastSentAt > 15000) {
           try { res.write('event: ping\ndata: {"type":"ping"}\n\n'); lastSentAt = Date.now(); } catch {}
         }
@@ -2946,7 +2946,7 @@ async function handleMessages(req, res) {
                 ctx.upstreamError.body.error.message,
               );
             }
-            // started 时 error 事件已在循环中经 SSE 下发，按规范 error 事件即终结
+            // If started, the loop already sent the error event over SSE. Per the spec, an error event terminates the stream.
           } else if (ctx.outputTokens === 0) {
             try { abortController.abort(); } catch {}
             if (!started) {
@@ -2960,7 +2960,7 @@ async function handleMessages(req, res) {
         }
       } catch (e) {
         if (aborted) {
-          // 客户端已断连，只清理（close handler 已调用 abortController.abort()）
+          // The client has disconnected. Only clean up (the close handler already called abortController.abort()).
         } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
           log('warn', 'Stream idle timeout', {
             path: '/v1/messages',
@@ -2975,7 +2975,7 @@ async function handleMessages(req, res) {
             outputTokens: ctx.outputTokens,
             cachedInputTokens: ctx.cachedInputTokens,
           });
-          try { abortController.abort(); } catch {} // 打断 CC 上游
+          try { abortController.abort(); } catch {} // Abort the upstream CC request.
           if (!started) {
             consecutiveTimeouts++;
             const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
@@ -2989,12 +2989,12 @@ async function handleMessages(req, res) {
             const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
               ? 'Response timeout - try reducing context length (summarize earlier messages)'
               : 'Response timeout - request timed out';
-            // end() 而不是 destroy()：理由见 handleChatCompletions 流式超时分支
+            // Use end() rather than destroy(): see the streaming timeout branch in handleChatCompletions for why.
             try { res.end(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: timeoutMsg }, retry_after: 5 })}\n\n`); } catch {}
           }
         } else {
           log('error', 'Anthropic stream error', { message: e.message });
-          try { abortController.abort(); } catch {} // 打断 CC 上游
+          try { abortController.abort(); } catch {} // Abort the upstream CC request.
           if (!started) {
             sendAnthropicError(res, 502, 'proxy_error', `Upstream error: ${e.message}`, 10);
             return;
@@ -3011,7 +3011,7 @@ async function handleMessages(req, res) {
 
       if (!res.writableEnded) res.end();
     } else {
-      // ── 非流式 Anthropic JSON ──
+      // ── Non-streaming Anthropic JSON ──
       const messageId = 'msg_' + randomUUID().slice(0, 12);
       let finishReason = 'stop';
       let sawFinish = false;
@@ -3064,10 +3064,10 @@ async function handleMessages(req, res) {
                   mappedTo: upstreamError.status,
                 });
                 break;
-              // 无内容的事件：与流式翻译器的静默列表保持一致。
-              // text-start / start / start-step / reasoning-start 原先只在流式路径被识别，
-              // 非流式路径会掉进 default 打成 'Unknown CC event type' —— 上游每个响应都会发，
-              // 于是线上刷屏。它们本身不携带内容（内容在 text-delta），纯粹是噪音。
+              // Events with no content: keep this list in sync with the streaming translator's list of silent events.
+              // text-start / start / start-step / reasoning-start were previously recognized only on the streaming path.
+              // On the non-streaming path they fell through to default and logged 'Unknown CC event type'. Upstream sends them with every response,
+              // flooding production logs. They're just noise: they carry no content (that's in text-delta).
               case 'text-start': case 'text-end': case 'start': case 'start-step':
               case 'reasoning-start': case 'reasoning-end':
               case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
@@ -3090,7 +3090,7 @@ async function handleMessages(req, res) {
         bytesReceived += value.length;
         const chunkText = decoder.decode(value, { stream: true });
         buf += chunkText;
-        // 无换行则不可能产生完整行，跳过全量 split
+        // Without a newline there can't be a complete line, so skip splitting the whole buffer.
         if (chunkText.indexOf('\n') !== -1) processLines();
       }
       idle.dispose();
@@ -3101,7 +3101,7 @@ async function handleMessages(req, res) {
         return;
       }
 
-      // 上游没有正常走完 finish —— 对齐 CLI 按可重试 502 处理，不谎报成功
+      // Upstream didn't finish normally. Match the CLI by returning a retryable 502 instead of reporting success.
       {
         const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
         if (incomplete) {
@@ -3113,8 +3113,8 @@ async function handleMessages(req, res) {
         }
       }
 
-      // 零输出判定改为按实际内容：上游偶发不回 totalUsage 时，旧逻辑（usage?.outputTokens ?? 0 === 0）
-      // 会把有完整文本的响应误杀成 429
+      // Detect zero output from the actual content. When upstream occasionally omits totalUsage, the old check (usage?.outputTokens ?? 0 === 0)
+      // would incorrectly return 429 even for responses with complete text.
       if (!fullText && !thinkingText && !toolCalls) {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
         sendAnthropicError(res, 429, 'rate_limit_error', 'Empty response from upstream (zero output tokens)', 10);
@@ -3144,7 +3144,7 @@ async function handleMessages(req, res) {
         partialLen: fullText ? fullText.length : 0,
       });
       try { reader?.cancel().catch(() => {}); } catch {}
-      try { abortController.abort(); } catch {} // 打断 CC 上游
+      try { abortController.abort(); } catch {} // Abort the upstream CC request.
       consecutiveTimeouts++;
       const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
         ? 'Response timeout - try reducing context length (summarize earlier messages)'
@@ -3153,13 +3153,13 @@ async function handleMessages(req, res) {
       sendAnthropicError(res, 429, 'rate_limit_error', timeoutMsg);
     } else {
       log('error', 'Upstream error', { message: e.message });
-      try { abortController.abort(); } catch {} // 打断 CC 上游
+      try { abortController.abort(); } catch {} // Abort the upstream CC request.
       sendAnthropicError(res, 502, 'proxy_error', `Upstream error: ${e.message}`, 10);
     }
   }
 }
 
-// ── 动态模型列表 ────────────────────────────────────
+// ── Dynamic model list ────────────────────────────────────
 
 let dynamicModels = null;
 let modelsLastFetch = 0;
@@ -3209,10 +3209,10 @@ async function fetchModels(apiKey) {
 }
 
 // ── OpenAI Responses API（/v1/responses）──────────────
-// 供 Codex 等使用 Responses 协议的客户端接入。代理仍是无状态转换层：
-// 把 input 翻译成内部 Chat 格式，复用同一套 CC 转发管线。
-// 不支持 previous_response_id / store（需要服务端保存会话，与无状态定位冲突），
-// 收到直接 400，避免静默降级成错误答案。
+// Supports Codex and other clients that use the Responses protocol. The proxy remains a stateless translation layer:
+// convert input to the internal Chat format and reuse the same CC forwarding pipeline.
+// previous_response_id / store aren't supported because they require server-side conversation state.
+// Return 400 immediately if either is provided, rather than silently producing incorrect answers.
 
 function responsesTextOf(content) {
   if (typeof content === 'string') return content;
@@ -3220,12 +3220,12 @@ function responsesTextOf(content) {
   return content.map(p => (p && typeof p === 'object' ? (p.text || '') : '')).join('');
 }
 
-/** `input_image` 部件（含省略 type 只带 image_url 的写法）。 */
+/** `input_image` parts, including those with only image_url and no type. */
 function isResponsesImagePart(part) {
   return !!part && typeof part === 'object' && (part.type === 'input_image' || part.image_url !== undefined);
 }
 
-/** Responses 的图 → Chat 的 `image_url` 部件（对象形的 image_url，CC 侧读 `.url`）。 */
+/** Convert Responses images to Chat `image_url` parts (image_url is an object; CC reads `.url`). */
 function responsesImagePartsOf(parts) {
   if (!Array.isArray(parts)) return [];
   return parts.filter(isResponsesImagePart).map(part => {
@@ -3235,18 +3235,18 @@ function responsesImagePartsOf(parts) {
   }).filter(Boolean);
 }
 
-// data URL 图片：一段文本里超过这个长度的 data URL 就当成"图"，提出来单独发；小图留在文本里
+// Data URL images: extract data URLs in text that exceed this length and send them as separate images. Leave smaller ones inline.
 const INLINE_IMAGE_MIN = 256 * 1024;
-// 单张 data URL 上限：再大就不要了，只留一句占位说明（既撑爆上游窗口，也撑爆内存）
+// Per-image data URL limit: discard anything larger and leave a short placeholder. Oversized images exhaust both the upstream context window and memory.
 const MAX_TOOL_IMAGE_URL = 12 * 1024 * 1024;
 const DATA_URL_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi;
 
-// 从一段文本里捞出体积可观的 data URL 图片，原地替换成 [image] 占位。
-// 必要性：base64 一旦被上游按**文本**分词就极其昂贵 —— 真机实测单张 2.76MB 截图 ≈ 1.92M token。
+// Extract large data URL images from text and replace each one in place with [image].
+// Why: base64 is extremely expensive when upstream tokenizes it as **text**. In testing on a real device, a single 2.76MB screenshot used about 1.92M tokens.
 function extractInlineImages(text) {
   const images = [];
   const stripped = String(text).replace(DATA_URL_RE, (url) => {
-    if (url.length < INLINE_IMAGE_MIN) return url;          // 小图留文本，别把工具输出切碎
+    if (url.length < INLINE_IMAGE_MIN) return url;          // Leave small images inline so tool output isn't broken up.
     if (url.length > MAX_TOOL_IMAGE_URL) return '[image omitted: too large]';
     images.push(url);
     return '[image]';
@@ -3254,9 +3254,9 @@ function extractInlineImages(text) {
   return { text: stripped, images };
 }
 
-// Responses 的 function_call_output.output 可能是字符串，也可能是内容块数组；后者能带图。
-// Codex Desktop 的截图工具就是 [{type:'input_image', image_url:'data:image/png;base64,...'}]。
-// 返回 { text, images }，images 为 data URL 字符串数组。
+// Responses function_call_output.output may be a string or an array of content blocks. The array can include images.
+// The Codex Desktop screenshot tool returns [{type:'input_image', image_url:'data:image/png;base64,...'}].
+// Return { text, images }, where images is an array of data URL strings.
 function splitToolOutput(output) {
   if (output === undefined || output === null) return { text: '', images: [] };
   const texts = [];
@@ -3277,12 +3277,12 @@ function splitToolOutput(output) {
           if (url.length <= MAX_TOOL_IMAGE_URL) images.push(url);
           else texts.push('[image omitted: too large]');
         } else if (url) {
-          texts.push(`[image: ${url}]`);      // 外链图上游不认，只能留个说明
+          texts.push(`[image: ${url}]`);      // Upstream doesn't support externally linked images, so leave a note instead.
         }
       } else if (typeof part.text === 'string') {
         pushText(part.text);
       } else {
-        pushText(JSON.stringify(part));       // 未知块保持原样，与旧行为一致
+        pushText(JSON.stringify(part));       // Leave unknown blocks unchanged, matching the old behavior.
       }
     }
   } else {
@@ -3290,11 +3290,11 @@ function splitToolOutput(output) {
   }
   return { text: texts.filter(Boolean).join('\n'), images };
 }
-// 单条请求内"工具截图"的总字节预算。工具截图会随每一轮请求全量重传，是内存与首字延迟的
-// 头号杀手：真机实测一个 Codex 会话里 11 张截图 ≈5.5MB base64，配合 README 记录的内存放大
-// ×5.1~7.4，把 1GB 的机器打到 global OOM（node anon-rss 532MB，内核把整机拖死）。
-// 策略：从**最新**往回保留，预算内照发，超预算的老图替换成占位说明 —— 让模型知道有图被丢，
-// 而不是以为历史里本来就没图。CC_MAX_TOOL_IMAGE_MB=0 关闭该行为。
+// Total byte budget for "tool screenshots" in a single request. All tool screenshots are resent on every turn, making them the
+// biggest contributor to memory use and time to first token: on a real device, 11 screenshots in one Codex session amounted to ~5.5 MB of base64. With the memory amplification documented in the README
+// (5.1-7.4x), this triggered a global OOM on a 1 GB machine (node anon-rss reached 532 MB, and the kernel brought the entire system down).
+// Policy: Keep images starting with the **newest**. Send those within budget unchanged and replace older images that exceed it with a placeholder note so the model knows images were dropped
+// rather than assuming there were never any in the history. CC_MAX_TOOL_IMAGE_MB=0 disables this behavior.
 const MAX_TOOL_IMAGE_BYTES = (() => {
   const mb = Number.parseFloat(process.env.CC_MAX_TOOL_IMAGE_MB ?? '6');
   return Number.isFinite(mb) && mb > 0 ? Math.round(mb * 1024 * 1024) : 0;
@@ -3310,11 +3310,11 @@ function trimToolImages(messages) {
   if (!refs.length) return;
   const keep = new Set();
   let used = 0;
-  for (let i = refs.length - 1; i >= 0; i--) {           // 从最新往回挑，至少保一张
+  for (let i = refs.length - 1; i >= 0; i--) {           // Select images newest first, keeping at least one.
     const len = (refs[i].part.image_url && refs[i].part.image_url.url || '').length;
     if (keep.size === 0 || used + len <= MAX_TOOL_IMAGE_BYTES) { keep.add(i); used += len; }
   }
-  if (keep.size === refs.length) return;                 // 没超预算，原样不动
+  if (keep.size === refs.length) return;                 // Within budget; leave unchanged.
   let droppedBytes = 0;
   for (let i = 0; i < refs.length; i++) {
     if (keep.has(i)) continue;
@@ -3349,13 +3349,13 @@ function convertResponsesToChat(respReq) {
     if (sys) messages.push({ role: 'system', content: sys });
   }
 
-  // Responses 把 reasoning / message / function_call 拆成并列 item，
-  // Chat 要求它们挂在同一条 assistant 消息上，故先累积再冲刷。
+  // Responses represents reasoning / message / function_call as sibling items,
+  // but Chat requires them on the same assistant message, so accumulate them before flushing.
   let pending = null;
-  // 并行 tool_call 的图片必须集中放在所有 tool_result 之后：CC/Anthropic 要求
-  // tool_result 紧跟 tool_use，若图片 user 消息插在多个 tool_result 之间，会打断
-  // 配对 —— 上游报 "Tool result is missing for tool call ..."。
-  // 单个 tool_call 带图时图片本就在序列末尾，不受影响；并行多个都带图时才触发。
+  // Images from parallel tool_call items must be grouped after all tool_result items: CC/Anthropic requires
+  // tool_result to follow tool_use immediately. Inserting a user message with images between tool_result items breaks
+  // the pairing, and upstream reports "Tool result is missing for tool call ...".
+  // With a single tool_call that includes images, they're already at the end. This only happens when multiple parallel calls include images.
   let pendingToolImages = [];
   const flushToolImages = () => {
     if (!pendingToolImages.length) return;
@@ -3385,14 +3385,14 @@ function convertResponsesToChat(respReq) {
     for (const item of input) {
       if (!item || typeof item !== 'object') continue;
       const _itemType = item.type ?? (item.role ? 'message' : undefined);
-      // 非 function_call_output 的 item 打断了 tool_result 序列，先把累积的图片 flush
+      // An item other than function_call_output interrupted the tool_result sequence; flush the accumulated images first.
       if (_itemType !== 'function_call_output') flushToolImages();
-      // OpenAI 规范里 input 数组的联合类型第一个成员是 EasyInputMessage，它的
-      // required 只有 role 与 content —— type 是可选的（官方文档与 SDK 示例普遍写作
-      // { role: 'user', content: 'hi' }）。item.type 为 undefined 但有 role 时按
-      // message 处理，否则这类 item 会落进 default 被丢弃：全部省略时只剩
-      // "input is required" 的误导性报错；混合形态时更糟 —— 校验能过，用户在
-      // HTTP 200 下静默丢消息。这里只在 type 缺失时兜底，带 type 的 item 判定不变。
+      // In the OpenAI spec, EasyInputMessage is the first member of the input array's union type. Its
+      // only required fields are role and content; type is optional (official docs and SDK examples commonly use
+      // { role: 'user', content: 'hi' }). If item.type is undefined but role is present, treat the item as a
+      // message. Otherwise, it falls into the default branch and is dropped. If every item omits type, the only result is
+      // a misleading "input is required" error. Mixed forms are worse: validation passes, but the user silently loses messages
+      // despite an HTTP 200 response. Fall back only when type is missing; handling of items with a type is unchanged.
       switch (_itemType) {
         case 'reasoning': {
           const t = responsesReasoningOf(item);
@@ -3403,14 +3403,14 @@ function convertResponsesToChat(respReq) {
           const text = responsesTextOf(item.content);
           const images = responsesImagePartsOf(item.content);
           if (item.role === 'assistant') {
-            // assistant 消息上的图没有落点：Chat 的 assistant 内容只有文本槽
+            // There's nowhere to put images on assistant messages: Chat only has text slots for assistant content.
             if (text) ensurePending().content = text;
           } else if (item.role === 'system' || item.role === 'developer') {
             flushPending();
             messages.push({ role: 'system', content: text });
           } else if (images.length) {
-            // 用户槽的图必须原样保留：CC 只收 user 角色上的图，丢掉时上游照样回 200，
-            // 客户端侧看不见任何异常（只表现为模型"没看到图"）。
+            // Images in user content must be preserved as-is: CC accepts images only under the user role. If they're dropped, upstream still returns 200,
+            // so the client sees no error; the model just acts as if it "didn't see the image".
             flushPending();
             messages.push({
               role: 'user',
@@ -3432,19 +3432,19 @@ function convertResponsesToChat(respReq) {
         }
         case 'function_call_output': {
           flushPending();
-          // 工具结果里可能带图（Codex Desktop 截图工具即 output=[{type:'input_image', image_url:'data:image/png;base64,...'}]）。
-          // 绝不能 JSON.stringify 成文本送上游：base64 会按文本分词，真机实测单张 2.76MB 截图 ≈ 1.92M token，
-          // 直接撞穿模型 1M 窗口（"maximum context length is 1048576 tokens ... 1922800 in the messages"）。
-          // 官方 CLI 的排布是：tool-result 只放文本，图片提出来放进紧跟其后的一条 user 消息
-          // （见 command-code@1.66.0 dist/cli.mjs 的 convertUserMessage / tool_result 分支）。
+          // Tool results may include images (e.g., the Codex Desktop screenshot tool returns output=[{type:'input_image', image_url:'data:image/png;base64,...'}]).
+          // Never use JSON.stringify to send them upstream as text: base64 is tokenized as text. On a real device, one 2.76 MB screenshot used ~1.92M tokens,
+          // blowing past the model's 1M context window ("maximum context length is 1048576 tokens ... 1922800 in the messages").
+          // The official CLI puts only text in the tool-result and moves images to a user message immediately after it
+          // (see the convertUserMessage / tool_result branch in command-code@1.66.0 dist/cli.mjs).
           const { text, images } = splitToolOutput(item.output);
           messages.push({ role: 'tool', tool_call_id: item.call_id || '', content: text });
           if (images.length) {
             log('info', 'Deferred tool-output images (batched after tool results)', {
               call_id: item.call_id, count: images.length, bytes: images.reduce((a, u) => a + u.length, 0),
             });
-            // 不立即 push：并行 tool_call 的图片统一累积，由 flushToolImages() 放到所有
-            // tool_result 之后。content 走 image_url 形态，交给 buildCcRequest 的 user 图片分支转换。
+            // Don't push immediately: accumulate images from parallel tool_call items and let flushToolImages() place them after all
+            // tool_result items. Use the image_url form for content so buildCcRequest can convert it in the user image branch.
             pendingToolImages.push(
               ...images.map(url => ({ type: 'image_url', image_url: { url }, _toolImage: true })),
             );
@@ -3458,7 +3458,7 @@ function convertResponsesToChat(respReq) {
   flushPending();
   flushToolImages();
 
-  // 统一裁剪工具截图（此时所有 item 都已转成 chat 形态，按顺序处理最直观）
+  // Trim tool screenshots in one pass (all items are now in Chat format, so processing them in order is simplest).
   trimToolImages(messages);
 
   let tools;
@@ -3491,10 +3491,10 @@ function convertResponsesToChat(respReq) {
   return out;
 }
 
-// Responses 的 input_tokens 是总数，cached / cache_write 均为其子集 ——
-// 与 Anthropic 相反（那里 cache_read 是独立增量，必须做减法，见 issue #25）。
-// 本代理上游 CC 的 inputTokens 同样已含缓存，故此处直接沿用、不做减法。
-// 实测：total_tokens === input_tokens + output_tokens（即使 cached 占绝大多数）。
+// In Responses, input_tokens is the total, and cached / cache_write are both subsets of it.
+// This differs from Anthropic, where cache_read is counted separately and must be subtracted (see issue #25).
+// The proxy's upstream CC inputTokens also includes cached tokens, so use it as-is without subtraction.
+// Verified in testing: total_tokens === input_tokens + output_tokens (even when cached accounts for most of the total).
 function buildResponsesUsage(usage, fallbackOutputTokens) {
   const u = usage || {};
   normalizeUsage(u);
@@ -3502,7 +3502,7 @@ function buildResponsesUsage(usage, fallbackOutputTokens) {
   const outTok = u.outputTokens || fallbackOutputTokens || 0;
   return {
     input_tokens: inTok,
-    // 规范里 cached_tokens 与 cache_write_tokens 都是 required
+    // The spec requires both cached_tokens and cache_write_tokens.
     input_tokens_details: {
       cached_tokens: u.cachedInputTokens || 0,
       cache_write_tokens: (u.inputTokenDetails && u.inputTokenDetails.cacheWriteTokens) || 0,
@@ -3577,7 +3577,7 @@ function sendResponsesError(res, status, type, message, retryAfter) {
   sendJSON(res, status, body);
 }
 
-// CC NDJSON → Responses 具名 SSE 事件（每个事件都必需的 sequence_number 递增发送）
+// Convert CC NDJSON to named Responses SSE events, incrementing the required sequence_number with each event.
 function createResponsesSseTranslator(model, responseId, created) {
   let seq = 0;
   const sse = (type, data) => 'event: ' + type + '\ndata: ' + JSON.stringify(Object.assign({ type, sequence_number: seq++ }, data)) + '\n\n';
@@ -3588,7 +3588,7 @@ function createResponsesSseTranslator(model, responseId, created) {
   let usage = null;
   let textAcc = '';
   let finishReason = null;
-  // 是否见过完成信号（见 incompleteUpstreamDetail 的口径说明）
+  // Whether a completion signal has been seen (see incompleteUpstreamDetail for the criteria).
   let sawFinish = false;
 
   const baseResponse = (status, output) => ({
@@ -3660,13 +3660,13 @@ function createResponsesSseTranslator(model, responseId, created) {
     inputTokens: 0,
     outputTokens: 0,
     cachedInputTokens: 0,
-    // 提前发 created/in_progress（不带内容）：上游是 reasoning 模型，大 prompt 首字可能要十几秒，
-    // 这期间一个字节都不出网就会被中间层（实测 EdgeOne 源站 ~15s）或客户端首字节超时掐掉
+    // Send created/in_progress early (without content): the upstream uses a reasoning model, so a large prompt can take more than 10 seconds to yield its first token.
+    // If not a single byte goes out during that time, an intermediary (observed EdgeOne origin timeout: ~15s) or the client's first-byte timeout will cut the connection.
     start: startResponse,
     get started() { return createdSent; },
-    // 是否真的产出过 output item（开过 item 或收尾过 item 都算）。
-    // #54 之后 created/in_progress 在收到 200 时就先行发出，started 恒为 true，
-    // 零输出防护不能再拿它当判据 —— 只能看「有没有实际内容」。
+    // Whether an output item was actually produced (opening or closing an item counts).
+    // Since #54, created/in_progress are sent as soon as a 200 arrives, so started is always true.
+    // The zero-output guard can no longer use it as a signal; it must check for actual content.
     get hasOutput() { return outputIndex > 0 || doneItems.length > 0; },
     get stopReason() { return finishReason; },
     parseLine(line) {
@@ -3724,8 +3724,8 @@ function createResponsesSseTranslator(model, responseId, created) {
 
         case 'finish': {
           sawFinish = true;
-          // 必须归一化：截断类不止 'length'（还有 max_output_tokens /
-          // model_context_window_exceeded），原来直接比对原始值会漏判成 completed。
+          // Normalization is required: truncation reasons include more than 'length' (also max_output_tokens /
+          // model_context_window_exceeded). Comparing raw values directly used to misclassify those cases as completed.
           finishReason = event.finishReason ? mapFinishReason(event.finishReason) : null;
           const u = event.totalUsage || event.usage || null;
           if (u) {
@@ -3740,9 +3740,9 @@ function createResponsesSseTranslator(model, responseId, created) {
 
         case 'error': {
           this.upstreamError = mapCcEventError(event);
-          // 上游在 HTTP 200 之后于**流内**报错时，这里以前只赋值不打日志：客户端收到 400，
-          // 而 journalctl 里一片安静（本次排障就是靠 nginx 的 body_bytes_sent=0 反推的）。
-          // 对齐 /v1/chat/completions 路径的 CC stream error。
+          // When the upstream reports an error **in the stream** after HTTP 200, this code used to set a value without logging it: the client got a 400,
+          // but journalctl showed nothing (we pieced this incident together from nginx's body_bytes_sent=0).
+          // Match the CC stream error handling on the /v1/chat/completions path.
           log('warn', 'CC stream error', {
             path: '/v1/responses',
             message: event.error?.message || event.message || 'Unknown error',
@@ -3760,8 +3760,8 @@ function createResponsesSseTranslator(model, responseId, created) {
     finish() {
       if (!createdSent) return [];
       const out = closeItem();
-      // 上游没有正常走完 finish —— 不能报 response.completed（那是把截断谎报成完整）。
-      // 对齐 CLI：按可重试的 upstream_error 处理。
+      // The upstream did not finish normally. Do not send response.completed, which would report truncated output as complete.
+      // Match the CLI: treat this as a retryable upstream_error.
       const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
       if (incomplete) {
         log('warn', 'Upstream stream incomplete', { path: '/v1/responses', reason: incomplete });
@@ -3772,8 +3772,8 @@ function createResponsesSseTranslator(model, responseId, created) {
         }));
         return out;
       }
-      // 'length' 表示被截断（max_output_tokens / model_context_window_exceeded 都归一到这里）；
-      // 'pause_turn' 同样是「后面还有内容没发完」，规范要求 status=incomplete。
+      // 'length' means the output was truncated (max_output_tokens / model_context_window_exceeded both normalize to it).
+      // 'pause_turn' also means there is more content to send, so the spec requires status=incomplete.
       const truncated = finishReason === 'length';
       const paused = finishReason === 'pause_turn';
       out.push(sse(truncated || paused ? 'response.incomplete' : 'response.completed', {
@@ -3844,7 +3844,7 @@ async function handleResponses(req, res) {
   };
   const ccBody = buildCcRequest(chatReq);
   const promptCacheKey = chatReq.prompt_cache_key;
-  // respReq 是 Codex/客户端送来的完整会话，比 chatReq 还大一份，及时释放避免内存驻留
+  // respReq holds the full conversation from Codex/the client and is larger than chatReq. Release it promptly so it does not stay in memory.
   chatReq = null;
   respReq = null;
 
@@ -3896,20 +3896,20 @@ async function handleResponses(req, res) {
         await waitDrain(res);
       };
 
-      // 上游已 200：立刻把响应头 + response.created / response.in_progress 推下去。
-      // 不能等首个内容事件 —— Codex 实测 reasoning_effort=max + 大 prompt，首字要 15s+，
-      // 这段时间此前**零字节出网**，于是 nginx access.log 全是 `499 0`（body_bytes_sent=0）、
-      // 中间 CDN（EdgeOne）按源站超时掐掉连接、客户端只能每 15 秒重试一次。
-      // created 是不带内容的协议首事件，先发符合 Responses 语义；上游随后失败会走 response.failed。
+      // The upstream returned 200: immediately send the response headers and response.created / response.in_progress downstream.
+      // Do not wait for the first content event: in Codex tests, reasoning_effort=max with a large prompt took 15s+ to produce the first token.
+      // Previously, **zero bytes went out** during that time, so nginx access.log was full of `499 0` (body_bytes_sent=0),
+      // the CDN in between (EdgeOne) closed the connection on its origin timeout, and the client could only retry every 15 seconds.
+      // created is the protocol's first event and carries no content, so sending it early follows Responses semantics. If the upstream fails later, send response.failed.
       await writeEvents(translator.start());
 
-      // SSE 保活：对齐 /v1/messages 的心跳思路，但这里发**注释行**。
-      // Responses 协议没有 ping 事件，塞未知 event 类型有被严格解析器判错的风险；
-      // 注释行（以 ':' 开头）按 SSE 规范必须被忽略 —— chat 端点在静默事件时也是这么发的。
-      // 为什么必须发：首字前的静默期实测 15~40s，中间层的"源站空闲"超时（EdgeOne 实测约 15s）
-      // 会把连接掐掉 —— 现象是客户端 ~16s 断连、代理侧 Client disconnected、nginx 只记到很少字节。
+      // SSE keepalive: follow the /v1/messages heartbeat approach, but send **comment lines** here.
+      // The Responses protocol has no ping event, and strict parsers may reject an unknown event type.
+      // The SSE spec requires comment lines (starting with ':') to be ignored. The chat endpoint also uses them for silent events.
+      // Why this is necessary: the observed wait for the first token is 15–40s, and an intermediary's "origin idle" timeout (about 15s on EdgeOne in tests)
+      // will cut the connection. The client disconnects at ~16s, the proxy logs Client disconnected, and nginx records very few bytes.
       const heartbeat = setInterval(() => {
-        // 回调是同步的，无法 await waitDrain，所以用 writableNeedDrain 直接跳过（背压时少一条注释无副作用）
+        // The callback is synchronous and cannot await waitDrain, so just skip the comment when writableNeedDrain is set (dropping one comment under backpressure is harmless).
         if (aborted || !started || res.writableEnded || res.writableNeedDrain) return;
         try { res.write(': keepalive\n\n'); } catch (e2) {}
       }, 5000);
@@ -3959,14 +3959,14 @@ async function handleResponses(req, res) {
                 'Empty response from upstream (zero output tokens)', 10);
               return;
             }
-            // created 已随 200 先行发出，响应头按 200 提交后状态码改不回 429 ——
-            // 这里再调 sendResponsesError 会抛 ERR_HTTP_HEADERS_SENT（issue #56）。
-            // 按本文件既有失败口径走 response.failed：空响应绝不能经 finish() 包装成
-            // response.completed 谎报成功（与 #38/#39 修掉的静默截断同类）。
+            // created was already sent with the 200, and once the headers are committed, the status cannot be changed to 429.
+            // Calling sendResponsesError here would throw ERR_HTTP_HEADERS_SENT (issue #56).
+            // Follow this file's existing failure handling and send response.failed. Never let finish() turn an empty response into
+            // response.completed and falsely report success (the same kind of silent truncation fixed in #38/#39).
             const failed = translator.fail('Empty response from upstream (zero output tokens)');
             if (failed.length) await writeEvents(failed);
-            // 就地收尾：下面的 return 会跳过流式分支尾部的 res.end()，
-            // 漏掉这条客户端会挂在永不结束的 SSE 上。
+            // End the response here: the return below skips res.end() at the end of the streaming branch.
+            // Without this call, the client will hang on an SSE stream that never ends.
             if (!res.writableEnded) res.end();
             return;
           } else {
@@ -3989,7 +3989,7 @@ async function handleResponses(req, res) {
             : 'Response timeout - request timed out';
           if (!started) { sendResponsesError(res, 429, 'rate_limit_error', timeoutMsg, 5); return; }
           if (!res.writableEnded) {
-            // end() 而不是 destroy()：理由见 handleChatCompletions 流式超时分支
+            // Use end(), not destroy(): see the streaming timeout branch in handleChatCompletions for why.
             try { res.end(translator.errorEvent(timeoutMsg)); } catch (e2) {}
           }
         } else {
@@ -4010,7 +4010,7 @@ async function handleResponses(req, res) {
 
       if (!res.writableEnded) res.end();
     } else {
-      // ── 非流式：缓冲完整 NDJSON 后一次性构造 Responses 对象 ──
+      // ── Non-streaming: buffer the full NDJSON, then build the Responses object in one pass. ──
       let fullText = '';
       let thinkingText = '';
       let usage = null;
@@ -4063,11 +4063,11 @@ async function handleResponses(req, res) {
                 mappedTo: upstreamError.status,
               });
               break;
-            // 无内容的事件：与流式翻译器以及另两条非流式路径保持一致。
-            // 这条路径原先**没有静默列表**，于是上游每个响应都会发的一串无内容事件
+            // Events without content: handle them consistently with the streaming translator and the other two non-streaming paths.
+            // This path used to have **no list of events to ignore**, so the series of content-free events sent with every upstream response
             //（text-start / text-end / start / start-step / reasoning-start / reasoning-end /
-            //  provider-metadata / tool-input-* / tool-error）全部掉进 default 打成
-            // 'Unknown CC event type'，线上刷屏、把真正的错误淹掉。
+            //  provider-metadata / tool-input-* / tool-error) all fell through to default and were logged as
+            // 'Unknown CC event type', flooding production logs and burying real errors.
             case 'text-start': case 'text-end': case 'start': case 'start-step':
             case 'reasoning-start': case 'reasoning-end':
             case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
@@ -4101,7 +4101,7 @@ async function handleResponses(req, res) {
         return;
       }
 
-      // 上游没有正常走完 finish —— 对齐 CLI 按可重试 502 处理，不谎报成功
+      // The upstream did not finish normally. Match the CLI and return a retryable 502 rather than reporting success.
       {
         const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
         if (incomplete) {
@@ -4160,7 +4160,7 @@ function handleHealth(req, res) {
   res.end('OK');
 }
 
-// ── 服务器 ──────────────────────────────────────────
+// ── Server ──────────────────────────────────────────
 
 const server = http.createServer(async (req, res) => {
   // CORS
@@ -4176,7 +4176,7 @@ const server = http.createServer(async (req, res) => {
   const host = req.headers.host || 'localhost';
   const url = new URL(req.url, `http://${host}`);
 
-  // 在途上限准入。/health 与 / 例外：探活与编排器不该因业务繁忙而收 503。
+  // Enforce the in-flight request limit, except for /health and /: health checks and orchestrators should not receive 503s when the service is busy.
   const isLiveness = url.pathname === '/health' || url.pathname === '/';
   if (!isLiveness && MAX_INFLIGHT > 0) {
     if (inflightCount >= MAX_INFLIGHT) {
@@ -4190,8 +4190,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     inflightCount++;
-    // 释放时机：响应写完（finish）或连接终止（close）—— 取先到者，且幂等，
-    // 保证任何退出路径（成功/出错/客户端断连/超时）都不会泄漏槽位。
+    // Release the slot when the response is fully written (finish) or the connection closes (close), whichever comes first. Release is idempotent,
+    // so no exit path (success, error, client disconnect, or timeout) leaks a slot.
     let released = false;
     const release = () => {
       if (released) return;
@@ -4221,13 +4221,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// 全局兜底：abort 触发的异步 rejection 不会让进程崩溃
+// Global fallback: asynchronous rejections triggered by abort do not crash the process.
 process.on('unhandledRejection', (reason) => {
   if (reason?.name === 'AbortError' || reason?.code === 'ABORT_ERR') {
-    // 客户端断连触发的 abort — 预期行为，静默处理
+    // An abort triggered by a client disconnect is expected and handled silently.
     log('info', 'Aborted request cleaned up');
   } else if (isRetryableUpstreamError(reason)) {
-    // 上游传输层闪断造成的异步 rejection（如 socket terminated），已被重试机制或上层吸收
+    // Asynchronous rejections caused by transient upstream transport failures (e.g., socket terminated) are already handled by retries or a higher layer.
     log('info', 'Upstream socket terminated asynchronously (handled)');
   } else {
     log('error', 'Unhandled rejection', { message: reason?.message || String(reason), stack: reason?.stack?.split('\n')[0] });
@@ -4242,24 +4242,24 @@ server.on('error', (err) => {
   log('error', 'Server error', { message: err?.message || String(err) });
   process.exit(1);
 });
-// ── keep-alive 时序（放在反向代理后面时是必调项） ──────────────
-// 反代（nginx/OpenResty）的 upstream keepalive_timeout 必须**小于**这里的值，
-// 否则反代会复用一条后端已经关掉的连接：它把请求体写过去，后端早已 FIN，
-// 写这一侧就是 EPIPE —— nginx 侧表现为
+// ── Keep-alive timing (must be tuned when running behind a reverse proxy) ──────────────
+// The reverse proxy's (nginx/OpenResty) upstream keepalive_timeout must be **less than** this value.
+// Otherwise, the proxy may reuse a connection the backend has already closed: it writes the request body after the backend has sent FIN,
+// so the write fails with EPIPE. On the nginx side, this appears as
 //   sendfile() failed (32: Broken pipe) while sending request to upstream
-// 而这条请求是 POST（非幂等），nginx 默认不会重试 → 客户端直接吃 502。
+// Because this is a POST (non-idempotent), nginx does not retry it by default, so the client gets a 502.
 //
-// Node 默认 keepAliveTimeout=5s。反代若用常见的 4s，余量只有 1 秒；一旦反代的
-// 空闲判定基准与后端差一点（大响应体读完的时刻 vs 后端写完的时刻），就会踩上。
-// 这里显式抬到 65s，让「谁先关」不再取决于一两秒的抖动 —— 与 Node 官方在
-// 反向代理后部署的建议一致（keepAliveTimeout > 前端 idle timeout）。
-// 反代侧仍建议设 keepalive_timeout 60s 以内。
+// Node defaults to keepAliveTimeout=5s. If the reverse proxy uses the common 4s setting, there is only one second of headroom. Even a small difference between when the proxy
+// and the backend start counting idle time (when the proxy finishes reading a large response body vs. when the backend finishes writing it) can trigger the race.
+// Explicitly raise the timeout to 65s so a second or two of jitter no longer determines which side closes first. This follows Node's official
+// recommendation for deployments behind a reverse proxy (keepAliveTimeout > frontend idle timeout).
+// Still, keep the reverse proxy's keepalive_timeout at 60s or less.
 const KEEPALIVE_TIMEOUT_MS = (() => {
   const ms = Number.parseInt(process.env.CC_KEEPALIVE_TIMEOUT_MS ?? '', 10);
   return Number.isFinite(ms) && ms > 0 ? ms : 65000;
 })();
 server.keepAliveTimeout = KEEPALIVE_TIMEOUT_MS;
-server.headersTimeout = KEEPALIVE_TIMEOUT_MS + 1000;   // Node 要求 headersTimeout > keepAliveTimeout
+server.headersTimeout = KEEPALIVE_TIMEOUT_MS + 1000;   // Node requires headersTimeout > keepAliveTimeout.
 
 server.listen(CFG.port, CFG.host, () => {
   log('info', 'CC Proxy started', {
@@ -4271,7 +4271,7 @@ server.listen(CFG.port, CFG.host, () => {
     emptySystemPlaceholder: CFG.emptySystemPlaceholder ? 'on (space placeholder for requests without system prompt, issue #17)' : 'off',
     logFile: CFG.logFile || '(console only)',
     clientDrainTimeout: CLIENT_DRAIN_TIMEOUT_MS > 0 ? `${CLIENT_DRAIN_TIMEOUT_MS}ms` : 'disabled',
-    keepAliveTimeout: `${KEEPALIVE_TIMEOUT_MS}ms (反代侧 keepalive_timeout 必须小于它)`,
+    keepAliveTimeout: `${KEEPALIVE_TIMEOUT_MS}ms (the reverse proxy's keepalive_timeout must be lower than this)`,
     idleTimeouts: `stream ${STREAM_IDLE_TIMEOUT_MS}ms / nonstream ${NONSTREAM_IDLE_TIMEOUT_MS}ms`,
     maxInflight: MAX_INFLIGHT > 0 ? `${MAX_INFLIGHT} (global, /health exempt)` : 'unlimited (CC_MAX_INFLIGHT=0)',
     upstreamProxy: redactProxyUrl(UPSTREAM_PROXY),
@@ -4283,7 +4283,7 @@ server.listen(CFG.port, CFG.host, () => {
   if (CLIENT_DRAIN_TIMEOUT_MS > 0) {
     log('info', 'Client drain timeout enabled', { timeoutMs: CLIENT_DRAIN_TIMEOUT_MS });
   }
-  // 内存提示：body 上限隐含的最坏内存 = 上限 × 实测放大系数（见 MAX_BODY_SIZE 注释 / issue #20）
+  // Memory note: worst-case memory implied by the body size limit = limit × measured amplification factor (see the MAX_BODY_SIZE comment / issue #20).
   const bodyCapMB = Math.round(MAX_BODY_SIZE / 1048576);
   const worstCaseMB = Math.round(bodyCapMB * 5.5);
   if (worstCaseMB >= 500) {

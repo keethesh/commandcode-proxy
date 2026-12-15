@@ -1,8 +1,8 @@
-// 连接生命周期与错误可观测性。
-// 这组用例来自一次真实线上故障的排查（间歇性反代 502 / 客户端 connection error）：
-//   ① 上游 error 事件自带 statusCode，被丢掉后 429/503 一律塌成 502
-//   ② 无内容事件的静默列表不全，Responses 非流式那条**根本没有**，日志被刷屏
-//   ③ 流空闲超时用 res.destroy() 收尾，把"代理主动截断"变成"把客户端连接搞断"
+// Connection lifecycle and error observability.
+// These cases came from a production incident with intermittent reverse-proxy 502s and client connection errors:
+//   1. Dropping statusCode from upstream error events turned 429 and 503 into 502.
+//   2. Incomplete ignore lists for content-free events flooded logs; non-streaming Responses had no list at all.
+//   3. Calling res.destroy() on stream idle timeout broke the client connection instead of closing the stream cleanly.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -11,12 +11,12 @@ import { setup, startProxy, allocPort, closeServer } from './helpers.mjs';
 const AUTH = { Authorization: 'Bearer user_test' };
 const CHAT = { model: 'm', messages: [{ role: 'user', content: 'hi' }] };
 
-// ── ① error 事件自带的 statusCode 必须被采纳 ──────────────────
-// CLI 的 readStreamErrorEvent 读的就是 error.statusCode / error.isRetryable，
-// 取值链是 parseEmbeddedErrorJSON(message)?.status ?? error.statusCode ?? null。
-// 原实现只看 message 里的 "<NNN>" 前缀，statusCode 全被丢掉 → 一律塌成 502。
+// ── 1. Honor statusCode from the error event ─────────────────
+// The CLI's readStreamErrorEvent reads error.statusCode and error.isRetryable.
+// The lookup order is parseEmbeddedErrorJSON(message)?.status ?? error.statusCode ?? null.
+// Previously, only the "<NNN>" message prefix was read, so statusCode was lost and errors fell back to 502.
 
-test('error 事件带 statusCode=429 → 回 429 且带 retry_after（不是 502）', async () => {
+test('An error event with statusCode=429 returns 429 and retry_after instead of 502', async () => {
   const s = await setup({ ndjson: [
     '{"type":"text-start"}',
     '{"type":"text-delta","text":"partial"}',
@@ -25,13 +25,13 @@ test('error 事件带 statusCode=429 → 回 429 且带 retry_after（不是 502
   try {
     const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     const j = await r.json();
-    assert.equal(r.status, 429, 'statusCode 是上游给的，不能抹成 502「服务端错误」');
+    assert.equal(r.status, 429, 'Honor the upstream statusCode rather than replacing it with a 502 server error');
     assert.equal(j.error.type, 'rate_limit_error');
-    assert.equal(j.retry_after, 30, '429 要带退避提示，否则客户端不知道等多久');
+    assert.equal(j.retry_after, 30, 'A 429 must tell the client how long to wait before retrying');
   } finally { await s.close(); }
 });
 
-test('error 事件带 statusCode=503 → 回 503', async () => {
+test('An error event with statusCode=503 returns 503', async () => {
   const s = await setup({ ndjson: [
     '{"type":"text-start"}',
     '{"type":"error","error":{"message":"service unavailable","statusCode":503}}',
@@ -42,7 +42,7 @@ test('error 事件带 statusCode=503 → 回 503', async () => {
   } finally { await s.close(); }
 });
 
-test('error 事件没有 statusCode → 回落 502（保持原行为）', async () => {
+test('An error event without statusCode still falls back to 502', async () => {
   const s = await setup({ ndjson: [
     '{"type":"text-start"}',
     '{"type":"error","error":{"message":"something broke"}}',
@@ -53,24 +53,24 @@ test('error 事件没有 statusCode → 回落 502（保持原行为）', async 
   } finally { await s.close(); }
 });
 
-test('message 里的 "<NNN>" 前缀优先于 statusCode（对齐 CLI 的取值链）', async () => {
+test('The "<NNN>" message prefix takes precedence over statusCode, matching the CLI', async () => {
   const s = await setup({ ndjson: [
     '{"type":"text-start"}',
     '{"type":"error","error":{"message":"<400> bad request","statusCode":503}}',
   ] });
   try {
     const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
-    assert.equal(r.status, 400, '<NNN> 前缀是最优先的取值来源');
+    assert.equal(r.status, 400, 'The <NNN> prefix is the first source for the status');
   } finally { await s.close(); }
 });
 
-// ── ② 无内容事件不应产生 Unknown CC event type 警告 ────────────
-// 上游每个响应都会发一串不携带内容的事件（text-start / text-end / start /
+// ── 2. Content-free events must not trigger Unknown CC event type warnings ──
+// Every upstream response includes content-free events (text-start / text-end / start /
 // start-step / reasoning-start / reasoning-end / provider-metadata /
-// tool-input-start|delta|end / tool-error）。Responses 非流式那条路径原先
-// 一个静默列表都没有，每个响应刷十来条 warn，真正的错误被淹没。
+// tool-input-start|delta|end / tool-error). The non-streaming Responses path had no ignore list,
+// so each response logged a dozen or so warnings that drowned out real errors.
 
-test('标准 NDJSON 序列不产生任何 Unknown CC event type 警告（三协议 × 流式/非流式）', async () => {
+test('Standard NDJSON emits no Unknown CC event type warnings in streaming or non-streaming mode across all three protocols', async () => {
   const s = await setup();
   try {
     const msg = { model: 'm', max_tokens: 50, messages: [{ role: 'user', content: 'hi' }] };
@@ -83,27 +83,27 @@ test('标准 NDJSON 序列不产生任何 Unknown CC event type 警告（三协�
 
     const logs = s.proxy.logs();
     assert.ok(!logs.includes('Unknown CC event type'),
-      '不应出现 Unknown CC event type 警告，实际命中：\n' +
+      'Unexpected Unknown CC event type warnings:\n' +
       logs.split('\n').filter(l => l.includes('Unknown CC')).join('\n'));
   } finally { await s.close(); }
 });
 
-// ── ③ 流空闲超时必须用 end() 收尾，不能 destroy() ──────────────
-// 原实现是 res.write(errEvent) 紧跟 res.destroy()：write 是异步的，destroy 会把
-// 尚未刷出的缓冲丢掉并发 RST。反代侧看到的就是 "upstream prematurely closed
-// connection" —— 响应头未转发时回 502，已转发时客户端看到 connection error。
+// ── 3. Use end(), not destroy(), on stream idle timeout ──────
+// Previously res.destroy() immediately followed res.write(errEvent). Writes are async,
+// so destroy drops buffered data and sends an RST. The reverse proxy sees "upstream prematurely closed
+// connection": it returns 502 before forwarding headers, or the client sees a connection error afterward.
 //
-// 判别方式：客户端必须能**完整读到**已产生的 delta 与超时错误事件。
-// destroy 会让这条读挂掉（ECONNRESET / terminated），end 则正常收束。
+// The client must read the full delta and timeout error event.
+// destroy breaks the read (ECONNRESET or terminated); end closes it cleanly.
 
-/** 一个只在 /v1/generate 上"发一半就挂住"的上游；其余路由正常应答。 */
+/** An upstream that stalls mid-response on /v1/generate and answers other routes normally. */
 async function startStallingUpstream() {
   const port = await allocPort();
   const server = http.createServer((req, res) => {
     req.on('data', () => {});
     req.on('end', () => {
       if (req.url !== '/v1/generate') {
-        // 预请求（fingerprint / lifecycle）必须正常应答，否则代理会卡在初始化上
+        // Answer fingerprint and lifecycle requests normally so the proxy can initialize.
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{}');
         return;
@@ -111,14 +111,14 @@ async function startStallingUpstream() {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('{"type":"text-start"}\n');
       res.write('{"type":"text-delta","text":"partial-content"}\n');
-      // 之后不再写任何数据 → 触发代理的流空闲超时
+      // Send no more data to trigger the proxy's stream idle timeout.
     });
   });
   await new Promise(r => server.listen(port, '127.0.0.1', r));
   return { port, close: () => closeServer(server) };
 }
 
-test('流空闲超时以 end() 收尾：已产生内容 + 错误事件都能完整送达', async () => {
+test('Stream idle timeout uses end() to deliver all generated content and the error event', async () => {
   const upstream = await startStallingUpstream();
   const proxy = await startProxy({ upstreamPort: upstream.port, env: { CC_STREAM_IDLE_MS: '300' } });
   try {
@@ -126,26 +126,26 @@ test('流空闲超时以 end() 收尾：已产生内容 + 错误事件都能完�
     const text = await r.text();
     assert.equal(r.status, 200);
     assert.ok(text.includes('partial-content'),
-      '已发出的内容不能因为收尾方式而丢失（destroy 会丢缓冲 + RST）');
+      'Closing the stream must not discard content already sent (destroy drops buffered data and sends RST)');
     assert.ok(text.includes('rate_limit_error'),
-      '超时错误事件必须完整送进流里，下游 SDK 才能按可重试错误处理');
+      'Deliver the full timeout error event so the client SDK can treat it as retryable');
   } finally { await proxy.kill(); await upstream.close(); }
 });
 
 
-// ── ④ keep-alive 时序必须在启动横幅里可见 ──────────────────────
-// 反代的 upstream keepalive_timeout 必须小于后端的 keepAliveTimeout，否则反代会
-// 复用一条后端已关闭的连接，写请求体时吃 EPIPE（POST 非幂等、nginx 默认不重试
-// → 客户端直接 502）。Node 默认 5s 与反代常见的 4s 只差 1 秒，太薄。
-test('启动横幅打出 keepAliveTimeout，便于与反代配置对齐', async () => {
+// ── 4. Show keep-alive timing in the startup banner ──────────
+// The reverse proxy's upstream keepalive_timeout must be shorter than the backend's keepAliveTimeout,
+// or the proxy may reuse a closed connection and hit EPIPE while writing the body. POST isn't idempotent,
+// and nginx won't retry it by default, so the client gets a 502. Node's 5 s default leaves only 1 s over the common 4 s proxy setting.
+test('The startup banner shows keepAliveTimeout for reverse proxy configuration', async () => {
   const s = await setup();
   try {
     const logs = s.proxy.logs();
     assert.ok(/keepAliveTimeout[":\s]+65000ms/.test(logs),
-      '启动横幅必须打出 keepAliveTimeout。实际：\n' +
+      'The startup banner must show keepAliveTimeout. Actual logs:\n' +
       logs.split('\n').filter(l => l.includes('CC Proxy started')).join('\n'));
-    assert.ok(logs.includes('反代侧 keepalive_timeout 必须小于它'),
-      '必须提示反代侧的对应设置，否则这个值没有可操作性');
+    assert.ok(logs.includes("the reverse proxy's keepalive_timeout must be lower than this"),
+      'The banner must explain how to configure the corresponding reverse proxy setting');
   } finally { await s.close(); }
 });
 

@@ -1,7 +1,5 @@
 # Command Code Proxy
 
-> [中文文档](README_zh.md)
-
 A reverse proxy that converts Command Code API to OpenAI / Anthropic compatible endpoints. Single file, zero external dependencies.
 
 Built by analyzing official CLI network traffic to accurately replicate the Command Code API request protocol, including device-fingerprint and lifecycle pre-requests.
@@ -41,8 +39,7 @@ commandcode/
 │   └── workflows/
 │       └── docker-publish.yml  # release branch / v* tags → GHCR multi-arch (latest + release)
 ├── captured-requests/    # Captured CLI traffic (protocol analysis reference)
-├── README.md             # This document (English)
-└── README_zh.md          # Chinese documentation
+└── README.md             # This document
 ```
 
 ## Configuration

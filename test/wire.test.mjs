@@ -1,27 +1,27 @@
-// wire 协议契约：断言发往 CC 上游 /v1/generate 的请求体形状。
-// 这类断言是挡住「静默丢消息 / 静默改语义」回归的关键 —— 只看 HTTP 状态码看不出来。
+// Wire protocol contract: check the request body sent to CC upstream at /v1/generate.
+// These assertions catch silent message loss or semantic changes that HTTP status codes miss.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup } from './helpers.mjs';
 
 const AUTH = { Authorization: 'Bearer user_test' };
 
-/** 取本次请求发往上游的 params.messages */
+/** Get the params.messages sent upstream for this request. */
 async function wireMessages(proxy, mock, path, body, headers = AUTH) {
   const r = await proxy.post(path, body, headers);
   await r.text();
   const g = mock.lastGenerate();
-  assert.ok(g, '应至少产生一条 /v1/generate（实际: ' + mock.seen.map(s => s.url).join(',') + '）');
+  assert.ok(g, 'Expected at least one /v1/generate request (saw: ' + mock.seen.map(s => s.url).join(',') + ')');
   return { status: r.status, params: g.body.params, config: g.body.config, headers: g.headers };
 }
 
-// params.system 的形态是 **块数组**，不是字符串 —— 对齐 CLI 的 toWireSystem：
+// params.system is an **array of blocks**, not a string, matching the CLI's toWireSystem:
 //   toWireSystem(e) { const t = e.length - 1;
 //     return e.map((e, n) => ({ type: 'text', text: n < t ? e.text + '\n' : e.text,
 //                               ...(e.cache ? { cache_control: { type: 'ephemeral' } } : {}) })); }
-// 早先「数组会被上游拒绝」的判断源自一次误诊（真因是 content 为字符串时整条 user 消息
-// 丢失，见 convertAnthropicToOpenAI 的注释），已更正。
-test('chat：system 提升到 params.system，形态为 CLI 的块数组', async () => {
+// The earlier claim that upstream rejects arrays was incorrect: string content caused the
+// entire user message to be dropped (see the comment in convertAnthropicToOpenAI).
+test('chat: system messages move to params.system as a CLI-style array of blocks', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -29,13 +29,13 @@ test('chat：system 提升到 params.system，形态为 CLI 的块数组', async
       messages: [{ role: 'system', content: 'you are terse' }, { role: 'user', content: 'hi' }],
     });
     assert.deepEqual(params.system, [{ type: 'text', text: 'you are terse' }],
-      '单个 system 段应序列化为一个文本块（末块不加 \\n）');
-    assert.equal(params.messages.length, 1, 'system 不应留在 messages 里');
+      'A single system segment should serialize as one text block without a trailing \\n');
+    assert.equal(params.messages.length, 1, 'System messages should not remain in messages');
     assert.equal(params.messages[0].role, 'user');
   } finally { await s.close(); }
 });
 
-test('chat：多个 system 段时非末块补 \\n（对齐 toWireSystem）', async () => {
+test('chat: with multiple system segments, all but the last block get a trailing \\n, matching toWireSystem', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -53,7 +53,7 @@ test('chat：多个 system 段时非末块补 \\n（对齐 toWireSystem）', asy
   } finally { await s.close(); }
 });
 
-test('chat：system 块上的 cache_control 原样下发（CLI 的 systemSections[].cache）', async () => {
+test('chat: cache_control on system blocks is sent unchanged, matching CLI systemSections[].cache', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -69,7 +69,7 @@ test('chat：system 块上的 cache_control 原样下发（CLI 的 systemSection
   } finally { await s.close(); }
 });
 
-test('chat：user 内容包成 [{type:text}] 结构', async () => {
+test('chat: user content is wrapped in a [{type:text}] array', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -79,7 +79,7 @@ test('chat：user 内容包成 [{type:text}] 结构', async () => {
   } finally { await s.close(); }
 });
 
-test('chat：assistant 历史按 [reasoning, text, tool-call] 次序回传', async () => {
+test('chat: assistant history is sent in [reasoning, text, tool-call] order', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -92,12 +92,12 @@ test('chat：assistant 历史按 [reasoning, text, tool-call] 次序回传', asy
     });
     const asst = params.messages.find(m => m.role === 'assistant');
     assert.deepEqual(asst.content.map(p => p.type), ['reasoning', 'text', 'tool-call'],
-      'CC 校验历史中的 reasoning，且次序必须与 CLI 一致');
+      'CC validates reasoning in message history, and the order must match the CLI');
     assert.equal(asst.content[0].text, 'thinking');
   } finally { await s.close(); }
 });
 
-test('chat：多模态 image_url 转成 CC image 结构', async () => {
+test('chat: multimodal image_url converts to a CC image block', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -111,7 +111,7 @@ test('chat：多模态 image_url 转成 CC image 结构', async () => {
   } finally { await s.close(); }
 });
 
-test('messages：Anthropic thinking block 回传为 reasoning_content', async () => {
+test('messages: Anthropic thinking blocks are sent back as reasoning_content', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/messages', {
@@ -126,12 +126,12 @@ test('messages：Anthropic thinking block 回传为 reasoning_content', async ()
     }, { 'x-api-key': 'user_test' });
     const asst = params.messages.find(m => m.role === 'assistant');
     assert.deepEqual(asst.content.map(p => p.type), ['reasoning', 'text'],
-      'Anthropic 的 thinking 必须转成 reasoning 回传，否则 CC 拒绝多轮');
+      'Anthropic thinking must be sent back as reasoning, or CC rejects multi-turn requests');
     assert.equal(asst.content[0].text, 'pondering');
   } finally { await s.close(); }
 });
 
-test('responses：带 type 的 input item 正常转换', async () => {
+test('responses: typed input items are converted correctly', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/responses', {
@@ -142,7 +142,7 @@ test('responses：带 type 的 input item 正常转换', async () => {
   } finally { await s.close(); }
 });
 
-test('responses：input 为字符串时等价于单条 user 消息', async () => {
+test('responses: string input is equivalent to a single user message', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/responses', {
@@ -152,7 +152,7 @@ test('responses：input 为字符串时等价于单条 user 消息', async () =>
   } finally { await s.close(); }
 });
 
-test('responses：function_call_output 映射成 tool 消息', async () => {
+test('responses: function_call_output maps to a tool message', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/responses', {
@@ -162,16 +162,16 @@ test('responses：function_call_output 映射成 tool 消息', async () => {
         { type: 'function_call_output', call_id: 'c1', output: 'out' },
       ],
     });
-    assert.ok(params.messages.some(m => m.role === 'tool'), 'function_call_output 应产出 tool 消息');
+    assert.ok(params.messages.some(m => m.role === 'tool'), 'function_call_output should produce a tool message');
   } finally { await s.close(); }
 });
 
-// ── 工具名完全不重命名（issue #36 / #37） ──────────────
-// wire 协议里没有工具重命名这回事。CLI 的 toWireToolName 只服务于「重放自家退役
-// 工具名的旧会话」（tool_search 在 CLI 里 visible:()=>false，从不进声明）；反代没有
-// catalog、没有退役名，因此声明与消息都必须原样透传 —— 只要有一处改名，下游就会按
-// 自己声明的名字派发不到工具。
-test('tools 声明不做名字重写（CLI 的 toWireTools 是原样 map）', async () => {
+// ── Preserve tool names verbatim (issues #36 and #37) ──────────────
+// The wire protocol does not rename tools. The CLI's toWireToolName only replays old sessions
+// with retired CLI tool names (tool_search has visible:()=>false and is never declared).
+// The proxy has no catalog or retired names, so pass declarations and messages through unchanged.
+// Renaming a tool anywhere prevents the downstream client from dispatching it by its declared name.
+test('Tool declarations preserve their names, matching CLI toWireTools', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -181,11 +181,11 @@ test('tools 声明不做名字重写（CLI 的 toWireTools 是原样 map）', as
       })),
     });
     assert.deepEqual(params.tools.map(t => t.name), ['bash_output', 'read_multiple_files', 'tool_search'],
-      '客户端声明的名字必须原样下发，否则客户端按自己的声明找不到工具');
+      'Names must be sent as declared so the client can look up the tools');
   } finally { await s.close(); }
 });
 
-test('tool_search 在 tool-call 里也**不**被重写（不套用 CLI 自家的退役名归一化）', async () => {
+test('tool_search stays unchanged in tool-call blocks without applying the CLI normalization for retired names', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -199,12 +199,12 @@ test('tool_search 在 tool-call 里也**不**被重写（不套用 CLI 自家的
     });
     const call = params.messages.find(m => m.role === 'assistant').content.find(p => p.type === 'tool-call');
     assert.equal(call.toolName, 'tool_search',
-      '客户端声明的就是 tool_search，消息里必须还是它；改成 search_tools 下游就派发不到');
-    assert.equal(params.tools[0].name, 'tool_search', '声明与消息必须同名');
+      'The client declared tool_search, so the message must use that name; search_tools would fail to dispatch downstream');
+    assert.equal(params.tools[0].name, 'tool_search', 'The declaration and message must use the same name');
   } finally { await s.close(); }
 });
 
-test('tool-result 的 toolName 与 tool-call 一致（CLI 用同一张 map）', async () => {
+test('tool-result and tool-call use the same toolName, as the CLI uses one map for both', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -218,12 +218,12 @@ test('tool-result 的 toolName 与 tool-call 一致（CLI 用同一张 map）', 
     const call = params.messages.find(m => m.role === 'assistant').content.find(p => p.type === 'tool-call');
     const res = params.messages.find(m => m.role === 'tool').content[0];
     assert.equal(res.toolName, call.toolName,
-      '调用名与结果名对不上会被上游判为无效的工具结果');
+      'Upstream rejects tool results whose names do not match their calls');
     assert.equal(res.toolName, 'tool_search');
   } finally { await s.close(); }
 });
 
-test('普通工具名在 tools 声明与 messages 里都不动', async () => {
+test('Ordinary tool names stay unchanged in both declarations and messages', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -241,7 +241,7 @@ test('普通工具名在 tools 声明与 messages 里都不动', async () => {
   } finally { await s.close(); }
 });
 
-test('#47 tool_choice: none（OpenAI 格式）清空 tools 且不下发 tool_choice（防 CC 上游 400）', async () => {
+test('#47 tool_choice: none (OpenAI format) clears tools and omits tool_choice to avoid an upstream CC 400', async () => {
   const s = await setup();
   try {
     const { params } = await wireMessages(s.proxy, s.mock, '/v1/chat/completions', {
@@ -249,12 +249,12 @@ test('#47 tool_choice: none（OpenAI 格式）清空 tools 且不下发 tool_cho
       tools: [{ type: 'function', function: { name: 'noop', parameters: { type: 'object', properties: {} } } }],
       tool_choice: 'none',
     });
-    assert.deepEqual(params.tools, [], 'none 语义为本轮禁用工具，下发空 tools 列表');
-    assert.equal(params.tool_choice, undefined, 'CC 只有 auto/any/tool 枚举，不能下发 type=none');
+    assert.deepEqual(params.tools, [], 'none disables tools for this turn, so send an empty tools list');
+    assert.equal(params.tool_choice, undefined, 'CC accepts only auto, any, or tool, so do not send type=none');
   } finally { await s.close(); }
 });
 
-test('#47 tool_choice: { type: "none" }（Anthropic 格式）同样清空 tools 且不下发 tool_choice', async () => {
+test('#47 tool_choice: { type: "none" } (Anthropic format) also clears tools and omits tool_choice', async () => {
   const s = await setup();
   try {
     const r = await s.proxy.post('/v1/messages', {

@@ -1,5 +1,5 @@
-// 测试用 mock 上游 + 代理进程管理。
-// 全部走 loopback，不需要真 key、不访问 Command Code 或 npm registry。
+// Mock upstream and proxy process management for tests.
+// Everything runs over loopback, with no real key or access to Command Code or the npm registry.
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -10,23 +10,23 @@ import { fileURLToPath } from 'node:url';
 
 export const REPO = dirname(fileURLToPath(import.meta.url)).replace(/[/\\]test$/, '');
 
-// ── 挂起保护 ──────────────────────────────────────────────
-// 不能用 --test-timeout：Node 18 没有该选项（20.11 才加入），加了会让
-// engines 下限直接跑不起来。改用启动一个 unref 的定时器，进程若因泄漏
-// 的 socket / 未 await 的句柄而无法退出，到点强制退出并说明原因。
-// 正常结束时定时器被 unref，不阻止退出。
+// ── Hang guard ──────────────────────────────────────────────
+// --test-timeout was added in Node 20.11 and would break tests on Node 18,
+// the minimum supported version. Use an unref'ed timer instead: if leaked
+// sockets or unawaited handles block shutdown, report the timeout and force exit.
+// The unref'ed timer does not prevent normal shutdown.
 const HANG_GUARD_MS = Number(process.env.CC_TEST_HANG_GUARD_MS ?? 120000);
 const hangGuard = setTimeout(() => {
-  console.error('[test] 超时未退出：疑似有 server/socket 未关闭（' +
-    '检查每个测试是否都在 finally 里 await close()）。强制退出。');
+  console.error('[test] Timed out waiting for the process to exit. A server or socket may still be open. ' +
+    'Check that every test uses await close() in its finally block. Forcing exit.');
   process.exit(1);
 }, HANG_GUARD_MS);
 hangGuard.unref?.();
 
-// 取一个当前空闲的端口：让内核分配（listen 0）后立刻释放。
-// 不能用 pid 派生区间 —— node --test 各文件并行，pid 取模会在不同 pid 间
-// 映射到同一区间（如 pid 100 与 pid 600 同桶），进而偶发 EADDRINUSE。
-// 内核分配把冲突面缩到「释放到重新占用」之间的极小窗口，调用方另有重试兜底。
+// Get a free port by letting the kernel assign one (listen 0), then releasing it.
+// Avoid PID-derived ranges: node --test runs files in parallel, and PID modulo can map
+// different PIDs to the same range (e.g. 100 and 600), causing intermittent EADDRINUSE.
+// Kernel allocation limits collisions to the gap between release and reuse; callers retry if needed.
 import net from 'node:net';
 export async function allocPort() {
   return await new Promise((resolve, reject) => {
@@ -40,11 +40,11 @@ export async function allocPort() {
 }
 
 /**
- * 关闭一个 http server，且**保证有界**。
- * server.close() 只停止接受新连接，会一直等到既有连接结束 —— 若有 keep-alive
- * 或未被对端关闭的 socket，它会永远挂着，把 CI 拖到 job 超时。
- * （实际发生过：Fork 测试漏写一个 await 导致 mock 泄漏，三个矩阵 job 全部
- *   空转 10 分钟后被取消。）故先强制断开所有连接，再 close，并叠加兜底超时。
+ * Close an HTTP server within a **bounded time**.
+ * server.close() stops accepting new connections but waits for existing ones to finish.
+ * Keep-alive sockets or sockets the peer never closes can hang CI until the job times out.
+ * This happened when a missing await in a fork test leaked a mock: all three matrix jobs
+ * timed out after 10 minutes. Force connections closed first, then call close with a fallback timeout.
  */
 export async function closeServer(server, timeoutMs = 3000) {
   if (!server || !server.listening) return;
@@ -53,7 +53,7 @@ export async function closeServer(server, timeoutMs = 3000) {
   try { server.closeAllConnections?.(); } catch {}
 }
 
-/** 启动一个 mock 上游。ndjson 为要回给代理的 CC NDJSON 行数组。 */
+/** Start a mock upstream. ndjson contains the CC NDJSON lines to return to the proxy. */
 export async function startMockUpstream(opts = {}) {
   const port = await allocPort();
   const seen = [];
@@ -63,8 +63,8 @@ export async function startMockUpstream(opts = {}) {
     req.on('end', async () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       seen.push({ url: req.url, method: req.method, headers: req.headers, raw });
-      // onRequest 返回 true 表示它自己接管了响应（可以只写一半就挂住，
-      // 用来模拟"上游有数据但长时间没有新数据"，触发代理的空闲超时）。
+      // When onRequest returns true, it handles the response itself. It can write part
+      // of the response and then stall to trigger the proxy's idle timeout.
       const handled = opts.onRequest ? await opts.onRequest(req, res, seen[seen.length - 1]) : false;
       if (handled === true) return;
       if (res.writableEnded) return;
@@ -87,7 +87,7 @@ export async function startMockUpstream(opts = {}) {
   });
   await new Promise(r => server.listen(port, '127.0.0.1', r));
   return { port, seen, close: () => closeServer(server),
-    // 最后一次 /v1/generate 的请求体（wire 层断言的主要入口）
+    // The latest /v1/generate request body, used by most wire assertions.
     lastGenerate: () => {
       const g = seen.filter(s => s.url === '/v1/generate').pop();
       return g ? { raw: g.raw, body: JSON.parse(g.raw), headers: g.headers } : null;
@@ -95,11 +95,11 @@ export async function startMockUpstream(opts = {}) {
     generateCount: () => seen.filter(s => s.url === '/v1/generate').length };
 }
 
-/** 在临时 cwd 中启动代理（复刻真实部署：proxy.mjs 与 config.json 同目录）。 */
+/** Start the proxy in a temporary cwd with proxy.mjs and config.json together, as in production. */
 export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
   const port = await allocPort();
   const logs = [];
-  // 自建的临时工作目录用完必须删；调用方传了 cwd 则由调用方负责。
+  // Remove the temporary directory we create; the caller owns any cwd it passes in.
   const ownWorkdir = cwd === undefined;
   const workdir = cwd ?? mkdtempSync(join(tmpdir(), 'ccp-test-'));
   copyFileSync(join(REPO, 'proxy.mjs'), join(workdir, 'proxy.mjs'));
@@ -110,7 +110,7 @@ export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
     cwd: workdir,
     env: { ...process.env, PORT: String(port), HOST: '127.0.0.1',
       CC_API_BASE: 'http://127.0.0.1:' + upstreamPort,
-      CC_USE_PROVIDER_MODELS: 'false',   // 不访问 /provider/v1/models
+      CC_USE_PROVIDER_MODELS: 'false',   // Do not call /provider/v1/models.
       ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -147,7 +147,7 @@ export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
   };
 }
 
-/** 一次性搭好 mock 上游 + 代理。 */
+/** Start both the mock upstream and the proxy. */
 export async function setup(opts = {}) {
   const mock = await startMockUpstream(opts);
   const proxy = await startProxy({ upstreamPort: mock.port, env: opts.env, cwd: opts.cwd });

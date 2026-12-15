@@ -2,12 +2,12 @@ name: Test
 
 on:
   push:
-    # 只在这些长期分支上跑 push；其余分支靠 pull_request 触发，避免同一提交跑两遍
+    # Run on pushes to long-lived branches only; use pull_request elsewhere to avoid duplicate runs.
     branches: [master, release]
   pull_request:
   workflow_dispatch:
 
-# 同一分支的新推送取消旧运行，避免排队浪费
+# Cancel older runs on the same branch to avoid wasting queue time.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -22,8 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 22 是 Dockerfile 的构建版本；24 是生产部署版本（systemd 里跑的就是 v24.x）。
-        # 18/20 不再覆盖，engines >=18 仅作声明；另由 test-bun 覆盖 Bun 运行时。
+        # The Dockerfile builds with Node 22; production runs Node 24.x under systemd.
+        # Node 18/20 are no longer tested despite engines >=18; test-bun covers Bun separately.
         node: ['22', '24']
     name: node ${{ matrix.node }}
     steps:
@@ -45,9 +45,9 @@ jobs:
         run: npm test
 
   test-bun:
-    # 社区用户有用 Bun 跑本代理的场景，单独用 Bun 跑一轮测试套件；
-    # 被测子进程经 process.execPath 派生，Bun 下整条链路都是 Bun。
-    # Bun 缺失的能力（node:http 不支持 CONNECT）在 test/fork.test.mjs 里显式跳过。
+    # Run the suite separately on Bun because some users run the proxy with it.
+    # Children are spawned via process.execPath, so they also run on Bun.
+    # test/fork.test.mjs skips CONNECT, which Bun's node:http does not support.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     name: bun
